@@ -16,7 +16,9 @@ import torch
 
 from .base_bundle_analysis import optimized_scale
 from .activation_alignment import (AlignedBundledBaseExpert, block_gpa,
-                                   right_rotate, rotate_covariance, similarity_metrics)
+                                   right_rotate, rotate_covariance, similarity_metrics,
+                                   rotation_metrics, original_space_metrics,
+                                   spectrum_retention)
 from .base_bundle_model import BundledBaseExpert, LowRankCorrection
 from .codebook_model import bank_for
 from .core import PackedResidual, pack_signs, unpack_signs
@@ -326,7 +328,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         parts_e = {rank: {"shape": (rows, cols), "d": bank.d, "groups": groups,
                           "sketches": {}, "group_id": {}, "scales": {}} for rank in ranks}
         if alignment:
-            for part in list(parts.values()) + list(parts_e.values()):
+            for part in parts_e.values():
                 part["rotations"] = {}
         for case in ("C", "D"):
             factor[case]["projections"][key] = {}
@@ -340,35 +342,59 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             rotation = [None] * len(members)
             align_metrics = {}
             individual_alignment = [{} for _ in members]
+            original_c = original_held_c = None
             if alignment:
                 alignment_started = stage_start()
                 align_wall = time.perf_counter()
                 align_metrics.update(similarity_metrics(w, members_sign, "before"))
-                rotation, gpa_metrics = block_gpa(w, config["alignment_block_size"])
+                rotation_fp32, gpa_metrics = block_gpa(w, config["alignment_block_size"])
                 align_metrics.update(gpa_metrics)
                 original_w = w
+                original_c = [(entry["covariance"].to(g.device).float() if entry is not None and
+                               entry.get("count", 0) else torch.eye(cols, device=g.device))
+                              for entry in entries]
+                held_entries_for_alignment = ([heldout["experts"].get(i, {}).get(key) for i in members]
+                                              if heldout is not None else [None] * len(members))
+                original_held_c = [(entry["covariance"].to(g.device).float() if entry is not None and
+                                    entry.get("count", 0) else None)
+                                   for entry in held_entries_for_alignment]
+                # Fit the rotation in FP32, then use the actually stored BF16
+                # blocks for compression and inference. This exposes the
+                # quantization error instead of hiding it in aligned metrics.
+                rotation = [qi.to(torch.bfloat16) if qi is not None else None
+                            for qi in rotation_fp32]
+                fp32_w = [right_rotate(wi, qi) for wi, qi in zip(w, rotation_fp32)]
                 w = [right_rotate(wi, qi) for wi, qi in zip(w, rotation)]
                 members_sign = [torch.cat([(wi[start:start + config["row_chunk"]].to(g.dtype) @ g >= 0)
                                            for start in range(0, rows, config["row_chunk"])])
                                 for wi in w]
                 align_metrics.update(similarity_metrics(w, members_sign, "after"))
-                for local, (expert_id, wi, original, qi) in enumerate(zip(members, w, original_w, rotation)):
+                signs_fp32 = [(wi.to(g.dtype) @ g >= 0) for wi in fp32_w]
+                align_metrics.update(similarity_metrics(fp32_w, signs_fp32, "after_fp32"))
+                for local, (expert_id, wi, original, qi, qi_fp32) in enumerate(
+                        zip(members, w, original_w, rotation, rotation_fp32)):
                     if qi is not None:
                         q_cpu = qi.cpu()
-                        for part in list(parts.values()) + list(parts_e.values()):
+                        for part in parts_e.values():
                             part["rotations"][expert_id] = q_cpu
-                        restored = right_rotate(wi, qi.transpose(-1, -2))
-                        eye = torch.eye(qi.shape[-1], device=qi.device)
-                        ortho_error = float((qi.transpose(-1, -2) @ qi - eye).abs().max())
                     else:
-                        restored, ortho_error = wi, 0.
-                    individual_alignment[local] = {
-                        "alignment_orthogonality_max_abs": ortho_error,
-                        "alignment_roundtrip_weight_rel_l2": float((restored-original).norm() /
-                                                                    original.norm().clamp_min(1e-30)),
-                        "alignment_norm_relative_error": float((wi.norm()-original.norm()).abs() /
-                                                               original.norm().clamp_min(1e-30))}
-                del original_w, restored
+                        identity = torch.eye(config["alignment_block_size"], device=g.device)
+                        qi_fp32 = identity.expand(
+                            (cols + config["alignment_block_size"] - 1) //
+                            config["alignment_block_size"], -1, -1)
+                        qi = qi_fp32.to(torch.bfloat16)
+                    metrics = rotation_metrics(original, qi_fp32, qi,
+                                               original_c[local], original_held_c[local])
+                    metrics.update({
+                        "alignment_orthogonality_max_abs": float((
+                            qi.float().transpose(-1, -2) @ qi.float() -
+                            torch.eye(qi.shape[-1], device=qi.device)).abs().max()),
+                        "alignment_roundtrip_weight_rel_l2": metrics[
+                            "alignment_bf16_roundtrip_weight_rel_l2"],
+                        "alignment_norm_relative_error": abs(metrics[
+                            "alignment_bf16_energy_ratio"] ** .5 - 1.)})
+                    individual_alignment[local] = metrics
+                del fp32_w, signs_fp32
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 align_metrics["alignment_wall_seconds"] = time.perf_counter() - align_wall
@@ -378,8 +404,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             for local, (expert_id, entry) in enumerate(zip(members, entries)):
                 item = shared_input_cache.get(expert_id) if not alignment and key in ("gate", "up") else None
                 if item is None:
-                    c_i = (entry["covariance"].to(g.device).float() if entry is not None and
-                           entry.get("count", 0) else torch.eye(cols, device=g.device))
+                    c_i = (original_c[local] if alignment else
+                           (entry["covariance"].to(g.device).float() if entry is not None and
+                            entry.get("count", 0) else torch.eye(cols, device=g.device)))
                     c_i = rotate_covariance(c_i, rotation[local])
                     cg_i = c_i @ g32
                     eig_started = stage_start()
@@ -399,8 +426,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             stage_end("covariance_eigendecomposition_and_projection_seconds", covariance_started)
             held_entries = ([heldout["experts"].get(i, {}).get(key) for i in members]
                             if heldout is not None else [None] * len(members))
-            held_c = [(entry["covariance"].to(g.device).float() if entry is not None and
-                       entry.get("count", 0) else None) for entry in held_entries]
+            held_c = (original_held_c if alignment else
+                      [(entry["covariance"].to(g.device).float() if entry is not None and
+                        entry.get("count", 0) else None) for entry in held_entries])
             held_c = [rotate_covariance(ci, qi) if ci is not None else None
                       for ci, qi in zip(held_c, rotation)]
             s = [x.norm(dim=1) for x in w]
@@ -442,6 +470,16 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     f[case].append((u, v))
                     source_energies[(case, local)] = float(spectrum_energy)
                     spectra[f"{key}_{expert_id}_{case}"] = singular.cpu().numpy()
+                    ordinary_metrics = {}
+                    if alignment and case == "D":
+                        ordinary = torch.linalg.svdvals(residual[base_case][local].float())
+                        ordinary_energy = float(residual[base_case][local].square().sum())
+                        spectra[f"{key}_{expert_id}_{case}_ordinary"] = ordinary.cpu().numpy()
+                        ordinary_metrics = {**spectrum_retention(ordinary, ordinary_energy,
+                                                                  "ordinary_svd"),
+                                            "ordinary_spectrum_source_energy": ordinary_energy}
+                    aware_metrics = (spectrum_retention(singular, spectrum_energy,
+                                                        "activation_svd") if alignment else {})
                     factor[case]["projections"][key][expert_id] = {"u": u.cpu(), "v": v.cpu()}
                     # Randomized SVD returns only its captured singular values.
                     # Normalize retention by the full source energy, not by
@@ -450,6 +488,11 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         ui, vi = u[:, :rank], v[:rank]
                         energy = float(singular[:rank].square().sum() / spectrum_energy)
                         approx = scales[base_case][local][:, None] * unscaled_base(code[base_case], g) + ui.float() @ vi.float()
+                        extra = {}
+                        if alignment:
+                            extra = {**ordinary_metrics, **aware_metrics,
+                                     **original_space_metrics(original_w[local], approx,
+                                         rotation[local], original_c[local], original_held_c[local])}
                         records.append({"layer": layer, "projection": key, "expert": expert_id,
                                         "group": group_id, "case": case, "rank": rank,
                                         "pre_bundle_bit_agreement": pair_agreement,
@@ -471,7 +514,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "heldout_activation_loss": (activation_loss(w[local], approx, held_c[local])
                                                                     if held_c[local] is not None else None),
                                         "weight_relative_error": float((w[local] - approx).norm() /
-                                                                       w[local].norm().clamp_min(1e-30))})
+                                                                       w[local].norm().clamp_min(1e-30)),
+                                        **extra})
             if "E" in config["cases"]:
                 geometry_started = stage_start()
                 geometry = (refinement_geometry(w, c, g, individual_signs=members_sign,
@@ -528,6 +572,24 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         final_base = (scales["B"][local][:, None] * unscaled_base(aware, g)
                                       if rollback else refined_scale[local][:, None] * unscaled)
                         base_loss = activation_loss(w[local], final_base, c[local])
+                        extra = {}
+                        if alignment:
+                            ordinary_residual = w[local] - final_base
+                            ordinary = torch.linalg.svdvals(ordinary_residual.float())
+                            ordinary_energy = float(ordinary_residual.square().sum())
+                            spectra[f"{key}_{expert_id}_E_r{rank}_ordinary"] = ordinary.cpu().numpy()
+                            extra = {**spectrum_retention(ordinary, ordinary_energy,
+                                                           "ordinary_svd"),
+                                     **spectrum_retention(singular, source_energy,
+                                                          "activation_svd"),
+                                     "ordinary_spectrum_source_energy": ordinary_energy,
+                                     **original_space_metrics(original_w[local], approximation,
+                                         rotation[local], original_c[local], original_held_c[local]),
+                                     "bit_preservation_before_refinement": float((
+                                         members_sign[local] == aware).float().mean()),
+                                     "bit_preservation_after_refinement": float((
+                                         members_sign[local] == (aware if rollback else refined_code)
+                                         ).float().mean())}
                         records.append({"layer": layer, "projection": key, "expert": expert_id,
                                         "group": group_id, "case": "E", "rank": rank,
                                         "pre_bundle_bit_agreement": pair_agreement,
@@ -554,7 +616,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "refine_rollback": rollback,
                                         "accepted_flip_ratio": refinement["accepted_flips"] / (rows * bank.d),
                                         "refinement_wall_seconds": refine_wall_seconds,
-                                        **refinement})
+                                        **refinement, **extra})
             for local, expert_id in enumerate(members):
                 for case in ("A", "B"):
                     parts[case]["scales"][expert_id] = scales[case][local].cpu()

@@ -405,6 +405,47 @@ versioned. The report and tabular metrics do not require them.
 
 ## Activation-aware grouped QJL Base and residual ablations
 
+### Optional block-wise GPA alignment for Case E
+
+Case E supports `--alignment True --alignment_block_size 128` (hyphenated
+block-size alias also works). The default is False and retains existing
+checkpoint behavior. Similarity grouping is fixed before alignment. Each
+group's row-normalized weights are fitted with independent FP32 orthogonal
+blocks (20 iterations, relative objective tolerance 1e-5), with the first
+expert as an identity anchor. The other experts' Q blocks are stored in BF16.
+The actual stored Q transforms weights and calibration covariance for
+compression, and transforms inputs for both the base and residual at runtime.
+Gate and Up use their own Q, so aligned experts use separate projection calls.
+Block size 256 is supported. Down uses five full 256-column blocks plus one
+128-column tail, stored with identity padding. The checkpoint byte count
+includes that padding; use a separate output directory for each block size.
+
+For the full K=3, D=2n, rank-256 comparison, using a separate output directory
+and the same calibration cache and seeds as the unaligned control:
+
+```bash
+OUTPUT_DIR=results/activation_bundle/optimized_exact_k3_r256_align128 \
+CACHE_DIR=results/activation_bundle/shared_cache_v2 \
+GROUP_SIZE=3 PAIRING=similarity QJL_D_FACTOR=2 CASES=E RANK=256 \
+SVD_METHOD=exact ALIGNMENT=True ALIGNMENT_BLOCK_SIZE=128 \
+TASKS=arc_easy,arc_challenge,hellaswag,winogrande \
+EVAL_BATCH_SIZE=1 EVAL_LIMIT=0 RESUME=1 PROFILE=1 \
+bash scripts/QJL/run_activation_bundle_sweep.sh
+```
+
+The command compresses, evaluates, and reports. Set `SKIP_EVAL=1` to stop
+after compression. The manifest checks resume settings, and evaluation checks
+alignment settings. Aligned checkpoints store only E's group sketches, scales,
+BF16 Q blocks, and BF16 rank factors. Per-expert CSV and spectrum NPZ include
+FP32/BF16 rotation checks, before/after similarity, ordinary and
+activation-aware residual spectrum, and original-coordinate reconstruction
+errors. Summary JSONs cover all projections, layers, and groups; storage and
+stage runtime appear in `alignment_storage.json` and `stage_profile.json`.
+Further details are in [ALIGNMENT_EXPERIMENT.md](scripts/QJL/ALIGNMENT_EXPERIMENT.md).
+
+Validation command: `.venv/bin/python -m pytest -q
+tests/test_activation_alignment.py tests/test_activation_bundle.py`.
+
 `scripts/QJL/run_activation_bundle.py` implements five cases using one
 calibration cache and one group map per layer/projection. A is seeded majority
 voting. B uses the covariance-projected energy and original weight row norm in
