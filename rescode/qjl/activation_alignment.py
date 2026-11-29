@@ -69,7 +69,10 @@ def similarity_metrics(weights, signs, suffix):
                      for i, j in pairs) / len(pairs)
     unanimous = float(torch.stack([(s == signs[0]) for s in signs[1:]])
                       .all(0).float().mean())
-    return {"matrix_cosine_" + suffix: float(matrix_cos.mean()),
+    ones = torch.stack(signs).sum(0, dtype=torch.int16)
+    majority_preservation = float(torch.maximum(ones, len(signs) - ones).float().mean() / len(signs))
+    return {"majority_bit_preservation_" + suffix: majority_preservation,
+            "matrix_cosine_" + suffix: float(matrix_cos.mean()),
             "row_cosine_" + suffix: float(row_cos.mean()),
             "row_cosine_p10_" + suffix: float(torch.quantile(row_cos, .10)),
             "row_cosine_p50_" + suffix: float(torch.quantile(row_cos, .50)),

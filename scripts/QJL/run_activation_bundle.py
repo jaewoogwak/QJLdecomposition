@@ -601,6 +601,7 @@ def report(args):
                       "row_cosine_p10_before", "row_cosine_p50_before", "row_cosine_p90_before",
                       "row_cosine_p10_after", "row_cosine_p50_after", "row_cosine_p90_after",
                       "pairwise_bit_agreement_before", "pairwise_bit_agreement_after",
+                      "majority_bit_preservation_before", "majority_bit_preservation_after",
                       "unanimous_bit_ratio_before", "unanimous_bit_ratio_after",
                       "conflicting_bit_ratio_before", "conflicting_bit_ratio_after",
                       "alignment_iterations", "alignment_gpa_loss",
@@ -640,7 +641,7 @@ def report(args):
                                  for path in spectrum_paths))
             spectra = {}
             if refresh_plots:
-                source_energies = {row["spectrum_file"].split(":", 1)[-1]:
+                source_energies = {row["spectrum_file"]:
                                    float(row["spectrum_source_energy"])
                                    for row in all_rows if row.get("spectrum_file") and
                                    row.get("spectrum_source_energy") not in (None, "")}
@@ -655,7 +656,7 @@ def report(args):
                             if case in ("C", "D", "E"):
                                 values = data[name].astype(np.float64)
                                 energy = values ** 2
-                                denominator = source_energies.get(name, energy.sum())
+                                denominator = source_energies.get(f"{path.name}:{name}", energy.sum())
                                 spectra.setdefault(case, []).append(energy / max(denominator, 1e-30))
             if spectra:
                 import matplotlib

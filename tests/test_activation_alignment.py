@@ -71,3 +71,14 @@ def test_case_e_alignment_checkpoint_and_forward(tmp_path):
     expected = sum(q.numel() * q.element_size() for part in state["projections"].values()
                    for q in part["rotations"].values())
     assert size["alignment_bytes"] == expected > 0
+
+
+def test_cli_alignment_flags():
+    import run_activation_bundle as runner
+    args = runner.arguments(["--mode", "sweep", "--cases", "E", "--group-size", "3",
+                             "--alignment", "True", "--alignment_block_size", "128"])
+    assert args.alignment and args.alignment_block_size == 128
+    assert not runner.arguments(["--mode", "sweep", "--alignment", "False"]).alignment
+    with pytest.raises(SystemExit):
+        runner.arguments(["--mode", "sweep", "--cases", "E", "--alignment", "True",
+                          "--alignment_block_size", "256"])
