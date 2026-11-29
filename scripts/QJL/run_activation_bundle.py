@@ -70,6 +70,9 @@ def arguments(argv=None):
     p.add_argument("--svd-oversample", type=int, default=16)
     p.add_argument("--svd-niter", type=int, default=2)
     p.add_argument("--svd-seed", type=int, default=0)
+    p.add_argument("--alignment", nargs="?", const="true", default="false",
+                   type=str.lower, choices=("true", "false"))
+    p.add_argument("--alignment_block_size", "--alignment-block-size", type=int, default=128)
     p.add_argument("--refine-sweeps", type=int, default=1)
     p.add_argument("--refine-block", type=int, default=32)
     p.add_argument("--refine-all-bits", action="store_true")
@@ -85,9 +88,17 @@ def arguments(argv=None):
     p.add_argument("--resume", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
     args = p.parse_args(argv)
+    args.alignment = args.alignment == "true"
     args.cases = [x.strip() for x in args.cases.split(",") if x.strip()]
     if len(set(args.cases)) != len(args.cases) or any(x not in ("original",) + CASES for x in args.cases):
         p.error("--cases must list distinct original,A,B,C,D,E values")
+    if args.alignment:
+        if args.alignment_block_size < 1 or any(n % args.alignment_block_size for n in (2048, 1408)):
+            p.error("alignment block size must divide both Qwen input dimensions (2048, 1408)")
+        if args.mode in ("compress", "sweep") and [c for c in args.cases if c != "original"] != ["E"]:
+            p.error("alignment is implemented for Case E; pass --cases E")
+        if args.mode == "eval" and args.case not in ("E", "original"):
+            p.error("alignment evaluation supports Case E only")
     if args.mode == "eval" and args.case is None:
         p.error("--case is required for eval")
     if (args.calibration_jsonl is None) != (args.heldout_jsonl is None):
@@ -346,7 +357,10 @@ def _config(args, layers):
             "refine_sweeps": args.refine_sweeps, "refine_block": args.refine_block,
             "refine_row_chunk": args.refine_row_chunk,
             "conflict_only": not args.refine_all_bits,
-            "row_chunk": args.row_chunk, "cases": [c for c in args.cases if c != "original"]}
+            "row_chunk": args.row_chunk, "cases": [c for c in args.cases if c != "original"],
+            **({"alignment": True, "alignment_block_size": args.alignment_block_size,
+                "alignment_dtype": "float32", "alignment_max_iterations": 10}
+               if args.alignment else {})}
 
 
 def _layer_paths(root, layer, config):
@@ -458,7 +472,7 @@ def compress(args, model, layers):
 
 
 def _resident(model):
-    sketch, scales, factors = {}, {}, {}
+    sketch, scales, factors, rotations = {}, {}, {}, {}
     for layer in model.model.layers:
         for expert in getattr(layer.mlp, "_compact_experts", ()):
             for base in expert.bases.values():
@@ -471,14 +485,20 @@ def _resident(model):
                     if tensor.is_cuda:
                         storage = tensor.untyped_storage()
                         factors[storage.data_ptr()] = storage.nbytes()
+            for rotation in getattr(expert, "rotations", {}).values():
+                tensor = rotation.q
+                if tensor.is_cuda:
+                    storage = tensor.untyped_storage()
+                    rotations[storage.data_ptr()] = storage.nbytes()
     projection = sum(bank.resident_bytes("cuda") for bank in
                      getattr(model, "_activation_bundle_banks", {}).values())
     return {"gpu_shared_sketch_bytes": sum(sketch.values()),
             "gpu_row_scale_bytes": sum(scales.values()),
             "gpu_lowrank_bytes": sum(factors.values()),
             "gpu_projection_bytes": projection,
+            "gpu_alignment_bytes": sum(rotations.values()),
             "gpu_compact_total_bytes": sum(sketch.values()) + sum(scales.values()) +
-                                       sum(factors.values()) + projection}
+                                       sum(factors.values()) + sum(rotations.values()) + projection}
 
 
 def evaluation_signature(args, case, rank):
@@ -576,7 +596,16 @@ def report(args):
                       "activation_loss", "heldout_activation_loss",
                       "activation_relative_l2_error", "heldout_relative_l2_error",
                       "weight_relative_error", "svd_energy", "theoretical_tail_error",
-                      "accepted_flip_ratio")
+                      "accepted_flip_ratio", "matrix_cosine_before", "matrix_cosine_after",
+                      "row_cosine_before", "row_cosine_after",
+                      "row_cosine_p10_before", "row_cosine_p50_before", "row_cosine_p90_before",
+                      "row_cosine_p10_after", "row_cosine_p50_after", "row_cosine_p90_after",
+                      "pairwise_bit_agreement_before", "pairwise_bit_agreement_after",
+                      "unanimous_bit_ratio_before", "unanimous_bit_ratio_after",
+                      "conflicting_bit_ratio_before", "conflicting_bit_ratio_after",
+                      "alignment_iterations", "alignment_gpa_loss",
+                      "alignment_orthogonality_max_abs", "alignment_roundtrip_weight_rel_l2",
+                      "alignment_norm_relative_error", "alignment_wall_seconds")
             for row in all_rows:
                 key = (row["case"], int(row["rank"]))
                 grouped.setdefault(key, []).append(row)
@@ -589,6 +618,18 @@ def report(args):
                         item[f"mean_{field}"] = sum(values) / len(values)
                 aggregate.append(item)
             atomic_json(out / "analysis_summary.json", aggregate)
+            by_projection = []
+            for (case, rank), subset in sorted(grouped.items()):
+                for projection in sorted({row["projection"] for row in subset}):
+                    selected = [row for row in subset if row["projection"] == projection]
+                    item = {"case": case, "rank": rank, "projection": projection,
+                            "matrix_count": len(selected)}
+                    for field in fields:
+                        values = [float(row[field]) for row in selected if row.get(field) not in (None, "", "None")]
+                        if values:
+                            item[f"mean_{field}"] = sum(values) / len(values)
+                    by_projection.append(item)
+            atomic_json(out / "analysis_summary_by_projection.json", by_projection)
             spectrum_paths = [args.checkpoint_dir / f"spectrum_layer_{layer}.npz"
                               for layer in config["layers"]]
             plot_dir = out / "plots"
@@ -764,6 +805,8 @@ def main(argv=None):
                   "--cases", ",".join(args.cases),
                   "--calibration-backend", args.calibration_backend,
                   "--hidden-cache", args.hidden_cache]
+        if args.alignment:
+            common += ["--alignment", "True", "--alignment_block_size", str(args.alignment_block_size)]
         if not args.length_bucketing:
             common.append("--no-length-bucketing")
         if args.profile:
@@ -807,6 +850,11 @@ def main(argv=None):
         if args.resume and cache_complete(args, select(args.layers, 24)):
             print("[calibrate] compatible covariance cache reused", flush=True)
             return
+    if args.mode == "eval" and args.case != "original":
+        config = json.loads((args.checkpoint_dir / "manifest.json").read_text())
+        if bool(config.get("alignment", False)) != args.alignment or (args.alignment and
+                config.get("alignment_block_size") != args.alignment_block_size):
+            raise ValueError("evaluation alignment flags do not match checkpoint manifest")
     if args.mode == "eval" and args.resume:
         rank = args.rank
         if args.case in ("C", "D", "E") and not args.explicit_rank:

@@ -24,6 +24,8 @@ args=(--mode "$MODE" --model-path "$MODEL_PATH" --output-dir "$OUTPUT_DIR"
       --pairing "$PAIRING" --layers "$LAYERS"
       --cases "$CASES" --task "$TASKS" --eval-batch-size "$EVAL_BATCH_SIZE"
       --eval-limit "$EVAL_LIMIT" --backend "$BACKEND")
+if [[ -n "${ALIGNMENT:-}" ]]; then args+=(--alignment "$ALIGNMENT"); fi
+if [[ -n "${ALIGNMENT_BLOCK_SIZE:-}" ]]; then args+=(--alignment_block_size "$ALIGNMENT_BLOCK_SIZE"); fi
 if [[ "${RESUME:-0}" == 1 ]]; then args+=(--resume); fi
 if [[ -n "${RANK:-}" ]]; then args+=(--rank "$RANK"); fi
 if [[ -n "${RANKS:-}" ]]; then args+=(--ranks "$RANKS"); fi

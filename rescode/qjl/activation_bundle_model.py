@@ -15,6 +15,8 @@ from pathlib import Path
 import torch
 
 from .base_bundle_analysis import optimized_scale
+from .activation_alignment import (AlignedBundledBaseExpert, block_gpa,
+                                   right_rotate, rotate_covariance, similarity_metrics)
 from .base_bundle_model import BundledBaseExpert, LowRankCorrection
 from .codebook_model import bank_for
 from .core import PackedResidual, pack_signs, unpack_signs
@@ -267,6 +269,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     if any(rank < 0 for rank in ranks):
         raise ValueError("rank must be nonnegative")
     max_rank = max(ranks)
+    alignment = config.get("alignment", False)
+    if alignment and config["cases"] != ["E"]:
+        raise ValueError("alignment compression supports case E only")
     base = {case: {"format": FORMAT, "layer": layer, "case": case, "projections": {}}
             for case in ("A", "B")}
     factor = {case: {"format": FORMAT, "layer": layer, "case": case, "rank": max_rank,
@@ -320,6 +325,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                            "sketches": {}, "group_id": {}, "scales": {}}
         parts_e = {rank: {"shape": (rows, cols), "d": bank.d, "groups": groups,
                           "sketches": {}, "group_id": {}, "scales": {}} for rank in ranks}
+        if alignment:
+            for part in list(parts.values()) + list(parts_e.values()):
+                part["rotations"] = {}
         for case in ("C", "D"):
             factor[case]["projections"][key] = {}
         for rank in ranks:
@@ -327,13 +335,52 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         for group_id, members in enumerate(groups):
             started = time.perf_counter()
             entries = [calibration["experts"].get(i, {}).get(key) for i in members]
+            w = [weights[i].float() for i in members]
+            members_sign = [signs[i] for i in members]
+            rotation = [None] * len(members)
+            align_metrics = {}
+            individual_alignment = [{} for _ in members]
+            if alignment:
+                alignment_started = stage_start()
+                align_wall = time.perf_counter()
+                align_metrics.update(similarity_metrics(w, members_sign, "before"))
+                rotation, gpa_metrics = block_gpa(w, config["alignment_block_size"])
+                align_metrics.update(gpa_metrics)
+                original_w = w
+                w = [right_rotate(wi, qi) for wi, qi in zip(w, rotation)]
+                members_sign = [torch.cat([(wi[start:start + config["row_chunk"]].to(g.dtype) @ g >= 0)
+                                           for start in range(0, rows, config["row_chunk"])])
+                                for wi in w]
+                align_metrics.update(similarity_metrics(w, members_sign, "after"))
+                for local, (expert_id, wi, original, qi) in enumerate(zip(members, w, original_w, rotation)):
+                    if qi is not None:
+                        q_cpu = qi.cpu()
+                        for part in list(parts.values()) + list(parts_e.values()):
+                            part["rotations"][expert_id] = q_cpu
+                        restored = right_rotate(wi, qi.transpose(-1, -2))
+                        eye = torch.eye(qi.shape[-1], device=qi.device)
+                        ortho_error = float((qi.transpose(-1, -2) @ qi - eye).abs().max())
+                    else:
+                        restored, ortho_error = wi, 0.
+                    individual_alignment[local] = {
+                        "alignment_orthogonality_max_abs": ortho_error,
+                        "alignment_roundtrip_weight_rel_l2": float((restored-original).norm() /
+                                                                    original.norm().clamp_min(1e-30)),
+                        "alignment_norm_relative_error": float((wi.norm()-original.norm()).abs() /
+                                                               original.norm().clamp_min(1e-30))}
+                del original_w, restored
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                align_metrics["alignment_wall_seconds"] = time.perf_counter() - align_wall
+                stage_end("alignment_seconds", alignment_started)
             covariance_started = stage_start()
             covariance_items = []
-            for expert_id, entry in zip(members, entries):
-                item = shared_input_cache.get(expert_id) if key in ("gate", "up") else None
+            for local, (expert_id, entry) in enumerate(zip(members, entries)):
+                item = shared_input_cache.get(expert_id) if not alignment and key in ("gate", "up") else None
                 if item is None:
                     c_i = (entry["covariance"].to(g.device).float() if entry is not None and
                            entry.get("count", 0) else torch.eye(cols, device=g.device))
+                    c_i = rotate_covariance(c_i, rotation[local])
                     cg_i = c_i @ g32
                     eig_started = stage_start()
                     roots_i = (regularized_roots(c_i, config["ridge"])
@@ -342,7 +389,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     item = {"covariance": c_i, "cg": cg_i,
                             "projected_energy": (cg_i * g32).sum(0),
                             "roots": roots_i}
-                    if key in ("gate", "up"):
+                    if not alignment and key in ("gate", "up"):
                         shared_input_cache[expert_id] = item
                 covariance_items.append(item)
             c = [item["covariance"] for item in covariance_items]
@@ -354,9 +401,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             if heldout is not None else [None] * len(members))
             held_c = [(entry["covariance"].to(g.device).float() if entry is not None and
                        entry.get("count", 0) else None) for entry in held_entries]
-            w = [weights[i].float() for i in members]
+            held_c = [rotate_covariance(ci, qi) if ci is not None else None
+                      for ci, qi in zip(held_c, rotation)]
             s = [x.norm(dim=1) for x in w]
-            members_sign = [signs[i] for i in members]
             base_started = stage_start()
             majority = vote(members_sign, _seeds(config, layer, key, group_id))
             aware = vote(members_sign, _seeds(config, layer, key, group_id),
@@ -536,6 +583,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             for row in records:
                 if row["layer"] == layer and row["projection"] == key and row["group"] == group_id:
                     row["group_compression_seconds"] = group_seconds
+                    if alignment:
+                        row.update(align_metrics)
+                        row.update(individual_alignment[members.index(row["expert"])])
             if progress is not None:
                 progress(layer, key, group_id, len(groups))
         for case in ("A", "B"):
@@ -563,17 +613,24 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
         shared[key] = {int(i): t.to(device) for i, t in part["sketches"].items()}
     experts = []
     for expert_id in range(n):
-        bases, corrections = {}, {}
+        bases, corrections, rotations = {}, {}, {}
         for key in KEYS:
             part = base_state["projections"][key]
             cols = part["shape"][1]
             bank = bank_for(banks, cols, config["qjl_d_factor"], config["projection_seed"])
             bases[key] = PackedResidual(shared[key][part["group_id"][expert_id]],
                 part["scales"][expert_id].to(device), cols, bank.d, bank, backend)
+            if expert_id in part.get("rotations", {}):
+                rotations[key] = part["rotations"][expert_id].to(device)
+            if config.get("alignment", False):
+                anchor = part["groups"][part["group_id"][expert_id]][0]
+                if (expert_id != anchor) != (key in rotations):
+                    raise ValueError("missing or unexpected alignment rotation")
             if factor_state is not None:
                 pair = factor_state["projections"][key][expert_id]
                 corrections[key] = LowRankCorrection(pair["u"].to(device), pair["v"].to(device))
-        experts.append(BundledBaseExpert(bases, corrections, backend))
+        experts.append(AlignedBundledBaseExpert(bases, corrections, backend, rotations)
+                       if rotations else BundledBaseExpert(bases, corrections, backend))
     router = block.gate
     shared_expert = getattr(block, "shared_expert", None)
     shared_gate = getattr(block, "shared_expert_gate", None)
@@ -614,7 +671,7 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
     if rank is None:
         rank = max(config.get("ranks", [config["rank"]]))
     disk = (root / "manifest.json").stat().st_size
-    sketch = scales = lowrank = count = 0
+    sketch = scales = lowrank = rotation_bytes = count = 0
     for layer in config["layers"]:
         path = (root / f"base_E_r{rank}_layer_{layer}.pt" if case == "E" else
                 root / f"base_{'A' if case == 'A' else 'B'}_layer_{layer}.pt")
@@ -625,6 +682,7 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
             count += len(part["scales"]) * rows * cols
             sketch += sum(t.numel() * t.element_size() for t in part["sketches"].values())
             scales += sum(t.numel() * t.element_size() for t in part["scales"].values())
+            rotation_bytes += sum(t.numel() * t.element_size() for t in part.get("rotations", {}).values())
         if case in ("C", "D", "E"):
             path = root / f"factor_{case}_r{rank}_layer_{layer}.pt"
             factors = torch.load(path, map_location="cpu", weights_only=False)
@@ -633,7 +691,9 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
                            factors["projections"].values() for expert in part.values()
                            for t in expert.values())
     return {"shared_sketch_bytes": sketch, "row_scale_bytes": scales,
-            "lowrank_residual_bytes": lowrank, "actual_checkpoint_bytes": disk,
-            "metadata_and_container_bytes": disk - sketch - scales - lowrank,
+            "lowrank_residual_bytes": lowrank, "alignment_bytes": rotation_bytes,
+            "alignment_bpw": 8 * rotation_bytes / count,
+            "actual_checkpoint_bytes": disk,
+            "metadata_and_container_bytes": disk - sketch - scales - lowrank - rotation_bytes,
             "routed_weight_count": count, "effective_bpw": 8 * disk / count,
             "bf16_storage_reduction": 1 - disk / (2 * count)}
