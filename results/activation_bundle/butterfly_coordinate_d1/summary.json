@@ -1,0 +1,29 @@
+[
+  {
+    "case": "E",
+    "rank": 256,
+    "average_accuracy": 0.23192677629537697,
+    "average_acc_norm": 0.26064039139977707,
+    "evaluation_wall_seconds": 3053.9693092312664,
+    "inference_latency_ms_per_forward": 3556.716296977053,
+    "arc_easy_acc": 0.2727272727272727,
+    "arc_easy_acc_norm": 0.2849326599326599,
+    "arc_challenge_acc": 0.19112627986348124,
+    "arc_challenge_acc_norm": 0.2363481228668942,
+    "shared_sketch_bytes": 1038090240,
+    "row_scale_bytes": 28016640,
+    "lowrank_residual_bytes": 7644119040,
+    "alignment_bytes": 170680320,
+    "alignment_parameter_count": 42670080,
+    "alignment_bpw": 0.10961174242424243,
+    "actual_checkpoint_bytes": 8886525755,
+    "metadata_and_container_bytes": 5619515,
+    "routed_weight_count": 12457082880,
+    "effective_bpw": 5.706970622643879,
+    "bf16_storage_reduction": 0.6433143360847575,
+    "original_model_checkpoint_bytes": 28632144944,
+    "estimated_full_model_checkpoint_bytes": 12604504939,
+    "whole_model_storage_reduction": 0.5597778313971083,
+    "expert_compression_ratio": 2.8035889893170065
+  }
+]

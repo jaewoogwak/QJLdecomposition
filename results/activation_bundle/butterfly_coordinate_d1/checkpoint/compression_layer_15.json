@@ -1,0 +1,32 @@
+{
+  "layer": 15,
+  "wall_seconds": 215.7144278762862,
+  "total_compression_seconds": 215.7144278762862,
+  "profile_enabled": true,
+  "stages": {
+    "encoding_and_grouping_seconds": 8.71468557137996,
+    "alignment_diagnostics_seconds": 35.43641441548243,
+    "butterfly_forward_seconds": 0.0,
+    "butterfly_loss_seconds": 0.45077670358121386,
+    "butterfly_backward_seconds": 0.0,
+    "butterfly_optimizer_update_seconds": 0.0,
+    "butterfly_coordinate_update_seconds": 41.753382229805,
+    "alignment_seconds": 77.96211971947923,
+    "covariance_transformation_seconds": 0.5748039493337274,
+    "covariance_eigendecomposition_seconds": 3.7107920427806675,
+    "covariance_eigendecomposition_and_projection_seconds": 4.419504078570753,
+    "base_voting_and_scale_seconds": 3.0898779998533428,
+    "svd_D_seconds": 16.346498801838607,
+    "activation_aware_residual_svd_seconds": 32.81604402279481,
+    "refinement_geometry_seconds": 0.2760186088271439,
+    "bit_refinement_seconds": 51.13479206431657,
+    "svd_E_seconds": 16.469545220956206,
+    "residual_reoptimization_seconds": 17.038405294530094
+  },
+  "checkpoint_io_seconds": 0.5674929223023355,
+  "cpu_peak_rss_bytes": 6262505472,
+  "covariance_cache_bytes": 2964925606,
+  "gpu_peak_allocated_bytes": [
+    15234741248
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "device": "NVIDIA RTX PRO 5000 Blackwell",
+  "rows": 1408,
+  "dimension": 2048,
+  "depth": 2,
+  "adam_steps": 700,
+  "coordinate_sweeps": 50,
+  "results": [
+    {
+      "method": "legacy-adam",
+      "steps_or_sweeps": 700,
+      "initial_cosine": -0.00014197826385498047,
+      "best_cosine": 0.17171013355255127,
+      "runtime_seconds": 38.09302261658013,
+      "peak_gpu_allocated_bytes": 1800154624
+    },
+    {
+      "method": "adam",
+      "steps_or_sweeps": 700,
+      "initial_cosine": -0.0001419529871782288,
+      "best_cosine": 0.1717102825641632,
+      "runtime_seconds": 15.278512510005385,
+      "peak_gpu_allocated_bytes": 1756866560,
+      "butterfly_forward_seconds": 5.83565404176712,
+      "butterfly_loss_seconds": 0.5135093760639429,
+      "butterfly_backward_seconds": 8.195196994781494,
+      "butterfly_optimizer_update_seconds": 0.39583859193325044
+    },
+    {
+      "method": "coordinate",
+      "steps_or_sweeps": 50,
+      "initial_cosine": -0.0001419529871782288,
+      "best_cosine": 0.17128552496433258,
+      "runtime_seconds": 1.3669938039965928,
+      "peak_gpu_allocated_bytes": 480735232,
+      "butterfly_loss_seconds": 0.007467744022607804,
+      "butterfly_coordinate_update_seconds": 1.354955327987671
+    }
+  ],
+  "loss_forward_backward_seconds": {
+    "gram": 0.010208732159808278,
+    "sum_square": 0.0005067186802625656,
+    "explicit": 0.0008894283231347799
+  }
+}
