@@ -29,6 +29,12 @@ from rescode.evaluation import evaluate_fewshot
 from rescode.merging.eval_summary import report_eval_summary
 from rescode.qjl.activation_bundle_model import (CASES, FORMAT, checkpoint_sizes,
                                                  compress_layer, load_checkpoint)
+from rescode.qjl.activation_bundle_model import KEYS, make_groups
+from rescode.qjl.activation_alignment import rotate_rows, similarity_metrics
+from rescode.qjl.activation_butterfly import apply_butterfly_batch, fit_joint_butterfly
+from rescode.qjl.codebook_model import bank_for
+from rescode.qjl.core import pack_signs
+from rescode.qjl.exponent_model import PROJECTIONS
 from rescode.qjl.base_bundle_analysis import StreamingRoutedMoments
 from rescode.qjl.activation_calibration import (FORMAT as CALIBRATION_FORMAT,
                                                 collect_layerwise, token_batches)
@@ -40,7 +46,7 @@ ALL_TASKS = "winogrande,arc_easy,arc_challenge,boolq,hellaswag,mmlu,openbookqa,r
 
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--mode", choices=("calibrate", "compress", "eval", "sweep", "report"), required=True)
+    p.add_argument("--mode", choices=("calibrate", "compress", "eval", "sweep", "report", "alignment-study", "alignment-compare"), required=True)
     p.add_argument("--model-path", type=Path, default=Path("/home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat"))
     p.add_argument("--output-dir", type=Path, default=Path("results/activation_bundle/d2n_k2"))
     p.add_argument("--checkpoint-dir", type=Path)
@@ -71,8 +77,21 @@ def arguments(argv=None):
     p.add_argument("--svd-niter", type=int, default=2)
     p.add_argument("--svd-seed", type=int, default=0)
     p.add_argument("--alignment", nargs="?", const="true", default="false",
-                   type=str.lower, choices=("true", "false"))
+                   type=str.lower, choices=("true", "false", "butterfly"))
     p.add_argument("--alignment_block_size", "--alignment-block-size", type=int, default=128)
+    p.add_argument("--butterfly_depth", "--butterfly-depth", type=int, default=1)
+    p.add_argument("--butterfly_steps", "--butterfly-steps", type=int, default=700)
+    p.add_argument("--butterfly_lr", "--butterfly-lr", type=float, default=.01)
+    p.add_argument("--butterfly-patience", type=int, default=50)
+    p.add_argument("--butterfly-improvement-tol", type=float, default=1e-5)
+    p.add_argument("--butterfly-early-stopping", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--butterfly-optimizer", choices=("adam", "coordinate"), default="adam")
+    p.add_argument("--butterfly-max-sweeps", type=int, default=50)
+    p.add_argument("--butterfly-sweep-tol", type=float, default=1e-5)
+    p.add_argument("--study-lrs", default="0.001,0.01,0.05")
+    p.add_argument("--study-depths", default="1,2")
+    p.add_argument("--study-methods", default="adam",
+                   help="comma-separated legacy-adam,adam,coordinate")
     p.add_argument("--refine-sweeps", type=int, default=1)
     p.add_argument("--refine-block", type=int, default=32)
     p.add_argument("--refine-all-bits", action="store_true")
@@ -88,13 +107,37 @@ def arguments(argv=None):
     p.add_argument("--resume", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
     args = p.parse_args(argv)
-    args.alignment = args.alignment == "true"
+    args.alignment = {"false": False, "true": True,
+                      "butterfly": "butterfly"}[args.alignment]
+    if args.mode in ("alignment-study", "alignment-compare"):
+        args.alignment = "butterfly"
+        try:
+            args.study_lrs = [float(value) for value in args.study_lrs.split(",")]
+            args.study_depths = [int(value) for value in args.study_depths.split(",")]
+        except ValueError:
+            p.error("--study-lrs and --study-depths require comma-separated numbers")
+        if (not args.study_lrs or not args.study_depths or
+                any(value <= 0 for value in args.study_lrs) or
+                any(value not in (1, 2) for value in args.study_depths) or
+                len(set(args.study_lrs)) != len(args.study_lrs) or
+                len(set(args.study_depths)) != len(args.study_depths)):
+            p.error("study learning rates must be positive and depths must be distinct 1,2")
+        args.study_methods = [value.strip() for value in args.study_methods.split(",") if value.strip()]
+        if (not args.study_methods or len(set(args.study_methods)) != len(args.study_methods) or
+                any(value not in ("legacy-adam", "adam", "coordinate")
+                    for value in args.study_methods)):
+            p.error("--study-methods must list distinct legacy-adam,adam,coordinate values")
     args.cases = [x.strip() for x in args.cases.split(",") if x.strip()]
     if len(set(args.cases)) != len(args.cases) or any(x not in ("original",) + CASES for x in args.cases):
         p.error("--cases must list distinct original,A,B,C,D,E values")
     if args.alignment:
-        if args.alignment_block_size < 1 or any(n % args.alignment_block_size for n in (2048, 1408)):
-            p.error("alignment block size must divide both Qwen input dimensions (2048, 1408)")
+        if args.alignment is True and args.alignment_block_size < 1:
+            p.error("GPA block size must be positive")
+        if args.alignment == "butterfly" and (args.butterfly_depth not in (1, 2) or
+                args.butterfly_steps < 1 or args.butterfly_lr <= 0 or
+                args.butterfly_patience < 1 or args.butterfly_improvement_tol < 0 or
+                args.butterfly_max_sweeps < 1 or args.butterfly_sweep_tol < 0):
+            p.error("butterfly requires depth 1 or 2, positive steps and learning rate")
         if args.mode in ("compress", "sweep") and [c for c in args.cases if c != "original"] != ["E"]:
             p.error("alignment is implemented for Case E; pass --cases E")
         if args.mode == "eval" and args.case not in ("E", "original"):
@@ -359,12 +402,402 @@ def _config(args, layers):
             "conflict_only": not args.refine_all_bits,
             "row_chunk": args.row_chunk, "cases": [c for c in args.cases if c != "original"],
             **({"alignment": True, "alignment_block_size": args.alignment_block_size,
-                "alignment_dtype": "float32", "alignment_max_iterations": 10}
-               if args.alignment else {})}
+                "alignment_dtype": "bfloat16", "alignment_max_iterations": 20,
+                "alignment_relative_tolerance": 1e-5,
+                "alignment_tail_policy": "padded_identity_v1"}
+               if args.alignment is True else
+               {"alignment": "butterfly", "butterfly_depth": args.butterfly_depth,
+                "butterfly_steps": args.butterfly_steps, "butterfly_lr": args.butterfly_lr,
+                "butterfly_patience": args.butterfly_patience,
+                "butterfly_improvement_tol": args.butterfly_improvement_tol,
+                "butterfly_early_stopping": args.butterfly_early_stopping,
+                "butterfly_optimizer": args.butterfly_optimizer,
+                "butterfly_adam_implementation": "batched-frobenius-v1",
+                "butterfly_max_sweeps": args.butterfly_max_sweeps,
+                "butterfly_sweep_tol": args.butterfly_sweep_tol,
+                "butterfly_scheduler": "CosineAnnealingLR", "butterfly_weight_decay": 0.,
+                "butterfly_dtype": "float32", "butterfly_format": "givens-v1"}
+               if args.alignment == "butterfly" else {})}
+
+
+@torch.no_grad()
+def alignment_study(args, model, layers):
+    """Fit the same fixed groups at each depth/LR without compression or evaluation."""
+    if len(layers) != 1:
+        raise ValueError("alignment study requires exactly one layer (default: 12)")
+    layer = layers[0]
+    root = args.output_dir
+    manifest = {
+        "mode": "alignment-study", "model_path": str(args.model_path.resolve()),
+        "model_identity": _model_identity(args.model_path), "layer": layer,
+        "group_size": args.group_size, "pairing": args.pairing,
+        "qjl_d_factor": args.qjl_d_factor, "projection_seed": args.projection_seed,
+        "pairing_seed": args.pairing_seed, "row_chunk": args.row_chunk,
+        "depths": args.study_depths, "learning_rates": args.study_lrs,
+        "maximum_steps": args.butterfly_steps, "scheduler": "CosineAnnealingLR",
+        "early_stopping": False, "weight_decay": 0., "precision": "float32",
+    }
+    manifest_path = root / "study_manifest.json"
+    if manifest_path.exists():
+        if json.loads(manifest_path.read_text()) != manifest:
+            raise ValueError("alignment study manifest does not match requested settings")
+        if not args.resume:
+            raise FileExistsError("study results exist; pass --resume to reuse them")
+    else:
+        atomic_json(manifest_path, manifest)
+    snapshots_at = {0, 50, 100, 200, 300, 500, 700, args.butterfly_steps}
+    snapshots_at = {step for step in snapshots_at if step <= args.butterfly_steps}
+    histories, snapshots, finals = [], [], []
+    banks = {}
+    block = model.model.layers[layer].mlp
+    outer = tqdm(total=len(PROJECTIONS) * len(args.study_depths) * len(args.study_lrs) *
+                 (len(block.experts) // args.group_size), desc="[study] groups",
+                 dynamic_ncols=True, unit="group")
+    for key, attr in PROJECTIONS.items():
+        weights = [getattr(expert, attr).weight.detach() for expert in block.experts]
+        rows, cols = weights[0].shape
+        bank = bank_for(banks, cols, args.qjl_d_factor, args.projection_seed)
+        g = bank.get(cols, weights[0].device)
+        signs = [torch.cat([(weight[start:start + args.row_chunk].float().to(g.dtype) @ g >= 0)
+                            for start in range(0, rows, args.row_chunk)]) for weight in weights]
+        packed = [pack_signs(sign).cpu() for sign in signs]
+        groups = make_groups(packed, bank.d, args.group_size, args.pairing,
+                             args.pairing_seed + layer * 1009 + KEYS.index(key) * 9176)
+        for depth in args.study_depths:
+            for lr in args.study_lrs:
+                for group_id, members in enumerate(groups):
+                    path = (root / "study_groups" / f"layer_{layer}" / key /
+                            f"depth_{depth}" / f"lr_{lr:g}" / f"group_{group_id}.json")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if args.resume and path.exists():
+                        result = json.loads(path.read_text())
+                        if result["members"] != members:
+                            raise ValueError(f"group mapping changed: {path}")
+                    else:
+                        group_weights = [weights[index].float() for index in members]
+                        group_snapshots = []
+
+                        def snapshot(step, angles, elapsed):
+                            aligned = [rotate_rows(weight, {"type": "butterfly", "angles": angle})
+                                       for weight, angle in zip(group_weights, angles)]
+                            aligned_signs = [torch.cat([
+                                (weight[start:start + args.row_chunk].to(g.dtype) @ g >= 0)
+                                for start in range(0, rows, args.row_chunk)]) for weight in aligned]
+                            metrics = similarity_metrics(aligned, aligned_signs, "aligned")
+                            group_snapshots.append({"step": step,
+                                "matrix_cosine": metrics["matrix_cosine_aligned"],
+                                "mean_row_cosine": metrics["row_cosine_aligned"],
+                                "pairwise_bit_agreement": metrics["pairwise_bit_agreement_aligned"],
+                                "majority_bit_preservation": metrics["majority_bit_preservation_aligned"],
+                                "alignment_runtime_seconds": elapsed})
+
+                        _, fit, history = fit_joint_butterfly(
+                            group_weights, depth=depth, steps=args.butterfly_steps, lr=lr,
+                            patience=args.butterfly_patience,
+                            improvement_tol=args.butterfly_improvement_tol,
+                            early_stopping=False, snapshot_steps=snapshots_at,
+                            snapshot_callback=snapshot,
+                            label=f"L{layer} {key} G{group_id + 1}/{len(groups)}")
+                        result = {"layer": layer, "projection": key, "group_id": group_id,
+                                  "members": members, "depth": depth, "learning_rate": lr,
+                                  "history": history, "snapshots": group_snapshots,
+                                  "best_step": fit["alignment_butterfly_best_step"],
+                                  "best_cosine": fit["alignment_butterfly_best_cosine"],
+                                  "optimization_seconds": fit["alignment_butterfly_optimization_seconds"]}
+                        atomic_json(path, result)
+                    identity = {field: result[field] for field in
+                                ("layer", "projection", "group_id", "depth", "learning_rate")}
+                    histories.extend({**identity, **row} for row in result["history"])
+                    snapshots.extend({**identity, **row} for row in result["snapshots"])
+                    finals.append({**identity, "best_step": result["best_step"],
+                                   "best_cosine": result["best_cosine"],
+                                   "optimization_seconds": result["optimization_seconds"]})
+                    outer.update(1)
+        del weights, signs, packed, groups
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    outer.close()
+    save_csv(root / "history.csv", histories)
+    save_csv(root / "snapshots.csv", snapshots)
+    save_csv(root / "per_group_summary.csv", finals)
+    summary = []
+    snapshot_summary = []
+    for depth in args.study_depths:
+        for lr in args.study_lrs:
+            selected = [row for row in finals if row["depth"] == depth and row["learning_rate"] == lr]
+            summary.append({"depth": depth, "learning_rate": lr, "groups": len(selected),
+                            "mean_best_step": sum(row["best_step"] for row in selected) / len(selected),
+                            "mean_best_cosine": sum(row["best_cosine"] for row in selected) / len(selected),
+                            "total_optimization_seconds": sum(row["optimization_seconds"] for row in selected)})
+            for step in sorted(snapshots_at):
+                matching = [row for row in snapshots if row["depth"] == depth and
+                            row["learning_rate"] == lr and row["step"] == step]
+                snapshot_summary.append({"depth": depth, "learning_rate": lr,
+                    "step": step, "groups": len(matching), **{
+                    field: sum(row[field] for row in matching) / len(matching)
+                    for field in ("matrix_cosine", "mean_row_cosine",
+                                  "pairwise_bit_agreement", "majority_bit_preservation",
+                                  "alignment_runtime_seconds")}})
+    save_csv(root / "summary.csv", summary)
+    save_csv(root / "snapshot_summary.csv", snapshot_summary)
+    atomic_json(root / "summary.json", {"configurations": summary,
+                                        "snapshots": snapshot_summary})
+    print(f"[study] saved {root / 'summary.json'}", flush=True)
+
+
+@torch.no_grad()
+def alignment_compare(args, model, layers):
+    """Compare historical Adam, batched Adam, and analytic coordinate ascent."""
+    if len(layers) != 1:
+        raise ValueError("alignment comparison requires one layer (default: 12)")
+    layer = layers[0]
+    root = args.output_dir
+    root.mkdir(parents=True, exist_ok=True)
+    methods = args.study_methods
+    if methods == ["adam"]:
+        methods = ["legacy-adam", "adam", "coordinate"]
+    config = {"mode": "alignment-compare", "model_path": str(args.model_path.resolve()),
+              "model_identity": _model_identity(args.model_path), "layer": layer,
+              "group_size": args.group_size, "pairing": args.pairing,
+              "qjl_d_factor": args.qjl_d_factor,
+              "projection_seed": args.projection_seed, "pairing_seed": args.pairing_seed,
+              "row_chunk": args.row_chunk, "methods": methods,
+              "depths": args.study_depths, "learning_rates": args.study_lrs,
+              "adam_steps": args.butterfly_steps, "coordinate_sweeps": args.butterfly_max_sweeps,
+              "coordinate_tolerance": args.butterfly_sweep_tol,
+              "adam_early_stopping": False, "precision": "float32"}
+    manifest = root / "comparison_manifest.json"
+    if manifest.exists():
+        if json.loads(manifest.read_text()) != config:
+            raise ValueError("alignment comparison manifest differs")
+        if not args.resume:
+            raise FileExistsError("comparison exists; pass --resume")
+    else:
+        atomic_json(manifest, config)
+    block = model.model.layers[layer].mlp
+    banks = {}
+    history_rows, snapshot_rows, final_rows = [], [], []
+    total_groups = (len(PROJECTIONS) * len(args.study_depths) *
+                    sum(1 if method == "coordinate" else len(args.study_lrs)
+                        for method in methods) *
+                    (len(block.experts) // args.group_size))
+    progress = tqdm(total=total_groups, desc="[compare] groups", unit="group",
+                    dynamic_ncols=True)
+    for key, attr in PROJECTIONS.items():
+        weights = [getattr(expert, attr).weight.detach() for expert in block.experts]
+        rows, cols = weights[0].shape
+        bank = bank_for(banks, cols, args.qjl_d_factor, args.projection_seed)
+        g = bank.get(cols, weights[0].device)
+        original_signs = [torch.cat([
+            (weight[start:start + args.row_chunk].float().to(g.dtype) @ g >= 0)
+            for start in range(0, rows, args.row_chunk)]) for weight in weights]
+        groups = make_groups([pack_signs(sign).cpu() for sign in original_signs],
+                             bank.d, args.group_size, args.pairing,
+                             args.pairing_seed + layer * 1009 + KEYS.index(key) * 9176)
+        for depth in args.study_depths:
+            for method in methods:
+                rates = [None] if method == "coordinate" else args.study_lrs
+                for lr in rates:
+                    for group_id, members in enumerate(groups):
+                        rate_name = "none" if lr is None else f"{lr:g}"
+                        path = (root / "groups" / key / f"depth_{depth}" / method /
+                                f"lr_{rate_name}" / f"group_{group_id}.json")
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        if args.resume and path.exists():
+                            result = json.loads(path.read_text())
+                            if result["members"] != members:
+                                raise ValueError(f"group mapping changed: {path}")
+                        else:
+                            group_weights = [weights[index].float() for index in members]
+                            group_snapshots = []
+                            budget = (args.butterfly_max_sweeps if method == "coordinate"
+                                      else args.butterfly_steps)
+                            snapshot_steps = ({0, 1, 2, 5, 10, 20, 30, 50, budget}
+                                              if method == "coordinate" else
+                                              {0, 50, 100, 200, 300, 500, 700, budget})
+                            snapshot_steps = {step for step in snapshot_steps if step <= budget}
+
+                            def snapshot(step, angles, elapsed):
+                                aligned = [rotate_rows(weight, {"type": "butterfly",
+                                                                "angles": angle})
+                                           for weight, angle in zip(group_weights, angles)]
+                                signs = [torch.cat([
+                                    (weight[start:start + args.row_chunk].to(g.dtype) @ g >= 0)
+                                    for start in range(0, rows, args.row_chunk)])
+                                    for weight in aligned]
+                                metrics = similarity_metrics(aligned, signs, "aligned")
+                                group_snapshots.append({"step": step,
+                                    "runtime_seconds": elapsed,
+                                    "matrix_cosine": metrics["matrix_cosine_aligned"],
+                                    "mean_row_cosine": metrics["row_cosine_aligned"],
+                                    "row_cosine_p10": metrics["row_cosine_p10_aligned"],
+                                    "row_cosine_p50": metrics["row_cosine_p50_aligned"],
+                                    "row_cosine_p90": metrics["row_cosine_p90_aligned"],
+                                    "pairwise_bit_agreement": metrics["pairwise_bit_agreement_aligned"],
+                                    "majority_bit_preservation": metrics["majority_bit_preservation_aligned"]})
+
+                            if torch.cuda.is_available() and group_weights[0].is_cuda:
+                                torch.cuda.reset_peak_memory_stats(group_weights[0].device)
+                            angles, fit, history = fit_joint_butterfly(
+                                group_weights, depth=depth, steps=args.butterfly_steps,
+                                lr=lr or args.butterfly_lr, early_stopping=False,
+                                label=f"L{layer} {key} G{group_id + 1}/{len(groups)}",
+                                snapshot_steps=snapshot_steps, snapshot_callback=snapshot,
+                                optimizer="coordinate" if method == "coordinate" else "adam",
+                                implementation="legacy" if method == "legacy-adam" else "optimized",
+                                max_sweeps=args.butterfly_max_sweeps,
+                                sweep_tol=args.butterfly_sweep_tol, profile=args.profile)
+                            stacked = torch.stack([weight.float() for weight in group_weights])
+                            angle_batch = torch.stack(angles)
+                            aligned_final = apply_butterfly_batch(stacked, angle_batch)
+                            final_signs = [torch.cat([
+                                (weight[start:start + args.row_chunk].to(g.dtype) @ g >= 0)
+                                for start in range(0, rows, args.row_chunk)])
+                                for weight in aligned_final]
+                            final_similarity = similarity_metrics(
+                                list(aligned_final), final_signs, "best")
+                            roundtrip = apply_butterfly_batch(aligned_final, angle_batch,
+                                                               inverse=True)
+                            roundtrip_error = float((roundtrip - stacked).norm() /
+                                                    stacked.norm().clamp_min(1e-30))
+                            generator = torch.Generator(device="cpu").manual_seed(0)
+                            probe = torch.randn(len(members), 16, cols, generator=generator).to(
+                                stacked.device)
+                            probe_back = apply_butterfly_batch(
+                                apply_butterfly_batch(probe, angle_batch),
+                                angle_batch, inverse=True)
+                            orthogonality_probe_error = float((probe_back - probe).norm() /
+                                                              probe.norm().clamp_min(1e-30))
+                            result = {"layer": layer, "projection": key, "group_id": group_id,
+                                      "members": members, "method": method, "depth": depth,
+                                      "learning_rate": lr, "history": history,
+                                      "snapshots": group_snapshots,
+                                      "best_step": fit["alignment_butterfly_best_step"],
+                                      "best_cosine": fit["alignment_butterfly_best_cosine"],
+                                      "runtime_seconds": fit["alignment_butterfly_optimization_seconds"],
+                                      "peak_gpu_bytes": fit.get("alignment_butterfly_peak_gpu_bytes", 0),
+                                      "orthogonality_probe_error": orthogonality_probe_error,
+                                      "roundtrip_weight_rel_l2": roundtrip_error,
+                                      "best_alignment_metrics": {
+                                          field.removesuffix("_best"): value
+                                          for field, value in final_similarity.items()},
+                                      "profile": {field: value for field, value in fit.items()
+                                                  if field.startswith("butterfly_") and
+                                                  field.endswith("_seconds")}}
+                            atomic_json(path, result)
+                        identity = {field: result[field] for field in
+                                    ("layer", "projection", "group_id", "method", "depth",
+                                     "learning_rate")}
+                        history_rows.extend({**identity, **row} for row in result["history"])
+                        snapshot_rows.extend({**identity, **row} for row in result["snapshots"])
+                        final_rows.append({**identity, "best_step": result["best_step"],
+                            "best_cosine": result["best_cosine"],
+                            "runtime_seconds": result["runtime_seconds"],
+                            "peak_gpu_bytes": result["peak_gpu_bytes"],
+                            "orthogonality_probe_error": result["orthogonality_probe_error"],
+                            "roundtrip_weight_rel_l2": result["roundtrip_weight_rel_l2"],
+                            **result["best_alignment_metrics"]})
+                        progress.update(1)
+        del weights, original_signs, groups
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    progress.close()
+    save_csv(root / "history.csv", history_rows)
+    save_csv(root / "snapshots.csv", snapshot_rows)
+    save_csv(root / "per_group_summary.csv", final_rows)
+    summary = []
+    snapshot_summary = []
+    for depth in args.study_depths:
+        for method in methods:
+            rates = [None] if method == "coordinate" else args.study_lrs
+            for lr in rates:
+                selected = [row for row in final_rows if row["depth"] == depth and
+                            row["method"] == method and row["learning_rate"] == lr]
+                baseline = [row for row in final_rows if row["depth"] == depth and
+                            row["method"] == "legacy-adam" and
+                            row["learning_rate"] == (lr if lr is not None else args.butterfly_lr)]
+                runtime = sum(row["runtime_seconds"] for row in selected)
+                baseline_runtime = sum(row["runtime_seconds"] for row in baseline)
+                summary.append({"depth": depth, "method": method, "learning_rate": lr,
+                    "groups": len(selected), "mean_best_step": sum(
+                        row["best_step"] for row in selected) / len(selected),
+                    "mean_best_cosine": sum(row["best_cosine"] for row in selected) / len(selected),
+                    "total_runtime_seconds": runtime,
+                    "speedup_vs_legacy_adam": baseline_runtime / runtime if baseline else None,
+                    "peak_gpu_bytes": max(row["peak_gpu_bytes"] for row in selected),
+                    "mean_orthogonality_probe_error": sum(
+                        row["orthogonality_probe_error"] for row in selected) / len(selected),
+                    "mean_roundtrip_weight_rel_l2": sum(
+                        row["roundtrip_weight_rel_l2"] for row in selected) / len(selected),
+                    **{f"mean_{field}": sum(row[field] for row in selected) / len(selected)
+                       for field in ("matrix_cosine", "row_cosine", "row_cosine_p10",
+                                     "row_cosine_p50", "row_cosine_p90",
+                                     "pairwise_bit_agreement",
+                                     "majority_bit_preservation")}})
+                for step in sorted({row["step"] for row in snapshot_rows if
+                                    row["depth"] == depth and row["method"] == method and
+                                    row["learning_rate"] == lr}):
+                    group = [row for row in snapshot_rows if row["depth"] == depth and
+                             row["method"] == method and row["learning_rate"] == lr and
+                             row["step"] == step]
+                    snapshot_summary.append({"depth": depth, "method": method,
+                        "learning_rate": lr, "step": step, "groups": len(group),
+                        **{field: sum(row[field] for row in group) / len(group)
+                           for field in ("runtime_seconds", "matrix_cosine",
+                                         "mean_row_cosine", "row_cosine_p10",
+                                         "row_cosine_p50", "row_cosine_p90",
+                                         "pairwise_bit_agreement",
+                                         "majority_bit_preservation")}})
+    save_csv(root / "summary.csv", summary)
+    save_csv(root / "snapshot_summary.csv", snapshot_summary)
+    atomic_json(root / "summary.json", {"configurations": summary,
+                                        "snapshots": snapshot_summary})
+    import matplotlib.pyplot as plt
+    for metric, filename, ylabel in (("mean_row_cosine", "cosine_vs_runtime.png",
+                                      "Mean row-wise cosine"),
+                                     ("pairwise_bit_agreement", "agreement_vs_runtime.png",
+                                      "Pairwise bit agreement")):
+        fig, ax = plt.subplots(figsize=(8, 5))
+        for depth in args.study_depths:
+            for method in methods:
+                rates = [None] if method == "coordinate" else args.study_lrs
+                for lr in rates:
+                    points = sorted((row for row in snapshot_summary if row["depth"] == depth and
+                                     row["method"] == method and row["learning_rate"] == lr),
+                                    key=lambda row: row["step"])
+                    ax.plot([row["runtime_seconds"] for row in points],
+                            [row[metric] for row in points], marker="o", markersize=3,
+                            label=f"{method} d{depth}" + (f" lr{lr:g}" if lr is not None else ""))
+        ax.set(xlabel="Alignment runtime per group (s)", ylabel=ylabel)
+        ax.grid(alpha=.3)
+        ax.legend(fontsize=7)
+        fig.tight_layout()
+        fig.savefig(root / filename, dpi=150)
+        plt.close(fig)
+    print(f"[compare] saved {root / 'summary.json'}", flush=True)
+
+
+def _butterfly_flags_match(config, args):
+    return all((
+        config.get("butterfly_depth") == args.butterfly_depth,
+        config.get("butterfly_steps") == args.butterfly_steps,
+        config.get("butterfly_lr") == args.butterfly_lr,
+        config.get("butterfly_patience", 50) == args.butterfly_patience,
+        config.get("butterfly_improvement_tol", 1e-5) == args.butterfly_improvement_tol,
+        config.get("butterfly_early_stopping", True) == args.butterfly_early_stopping,
+        config.get("butterfly_optimizer", "adam") == args.butterfly_optimizer,
+        config.get("butterfly_max_sweeps", 50) == args.butterfly_max_sweeps,
+        config.get("butterfly_sweep_tol", 1e-5) == args.butterfly_sweep_tol,
+        config.get("butterfly_adam_implementation", "batched-frobenius-v1") ==
+            "batched-frobenius-v1",
+        config.get("butterfly_scheduler", "CosineAnnealingLR") == "CosineAnnealingLR",
+        config.get("butterfly_weight_decay", 0.) == 0.,
+    ))
 
 
 def _layer_paths(root, layer, config):
-    names = [f"base_{case}_layer_{layer}.pt" for case in ("A", "B")]
+    names = ([] if config.get("alignment") == "butterfly" else
+             [f"base_{case}_layer_{layer}.pt" for case in ("A", "B")])
     if "E" in config["cases"]:
         names.extend(f"base_E_r{rank}_layer_{layer}.pt" for rank in config["ranks"])
     names += [f"factor_{case}_r{rank}_layer_{layer}.pt"
@@ -373,6 +806,8 @@ def _layer_paths(root, layer, config):
     names.append(f"per_expert_layer_{layer}.csv")
     names.append(f"spectrum_layer_{layer}.npz")
     names.append(f"compression_layer_{layer}.json")
+    if config.get("alignment") == "butterfly":
+        names.append(f"alignment_history_layer_{layer}.json")
     return [root / name for name in names]
 
 
@@ -423,13 +858,16 @@ def compress(args, model, layers):
             torch.cuda.reset_peak_memory_stats()
         started = time.perf_counter()
         stage_profile = {} if args.profile else None
+        alignment_history = {} if args.alignment == "butterfly" else None
         base, factors, refined, records, spectra = compress_layer(model.model.layers[layer].mlp,
                                             layer, calibration, config, banks, heldout,
-                                            profile=stage_profile, progress=progress)
+                                            profile=stage_profile, progress=progress,
+                                            alignment_history=alignment_history)
         bar.set_description_str(f"[compress] layer {layer}: checkpoint", refresh=False)
         checkpoint_started = time.perf_counter()
-        for case, state in base.items():
-            save_torch(root / f"base_{case}_layer_{layer}.pt", state)
+        if config.get("alignment") != "butterfly":
+            for case, state in base.items():
+                save_torch(root / f"base_{case}_layer_{layer}.pt", state)
         if "E" in config["cases"]:
             for rank in config["ranks"]:
                 save_torch(root / f"base_E_r{rank}_layer_{layer}.pt", refined[rank])
@@ -451,9 +889,13 @@ def compress(args, model, layers):
         save_csv(root / f"per_expert_layer_{layer}.csv",
                  [{key: row.get(key) for key in fields} for row in records])
         np.savez_compressed(root / f"spectrum_layer_{layer}.npz", **spectra)
+        if alignment_history is not None:
+            atomic_json(root / f"alignment_history_layer_{layer}.json", alignment_history)
         checkpoint_seconds = time.perf_counter() - checkpoint_started
+        total_compression_seconds = time.perf_counter() - started
         atomic_json(root / f"compression_layer_{layer}.json", {
-            "layer": layer, "wall_seconds": time.perf_counter() - started,
+            "layer": layer, "wall_seconds": total_compression_seconds,
+            "total_compression_seconds": total_compression_seconds,
             "profile_enabled": args.profile, "stages": stage_profile or {},
             "checkpoint_io_seconds": checkpoint_seconds,
             "cpu_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
@@ -486,10 +928,11 @@ def _resident(model):
                         storage = tensor.untyped_storage()
                         factors[storage.data_ptr()] = storage.nbytes()
             for rotation in getattr(expert, "rotations", {}).values():
-                tensor = rotation.q
-                if tensor.is_cuda:
-                    storage = tensor.untyped_storage()
-                    rotations[storage.data_ptr()] = storage.nbytes()
+                for tensor in ((rotation.angles, rotation.cosines, rotation.sines)
+                               if hasattr(rotation, "angles") else (rotation.q,)):
+                    if tensor.is_cuda:
+                        storage = tensor.untyped_storage()
+                        rotations[storage.data_ptr()] = storage.nbytes()
     projection = sum(bank.resident_bytes("cuda") for bank in
                      getattr(model, "_activation_bundle_banks", {}).values())
     return {"gpu_shared_sketch_bytes": sum(sketch.values()),
@@ -503,7 +946,7 @@ def _resident(model):
 
 def evaluation_signature(args, case, rank):
     manifest = args.checkpoint_dir / "manifest.json"
-    return {"case": case, "rank": rank if case in ("C", "D", "E") else 0,
+    signature = {"case": case, "rank": rank if case in ("C", "D", "E") else 0,
             "task": args.task, "eval_limit": args.eval_limit,
             "eval_batch_size": args.eval_batch_size, "backend": args.backend,
             "model_path": str(args.model_path.resolve()),
@@ -511,6 +954,17 @@ def evaluation_signature(args, case, rank):
             "checkpoint_dir": (str(args.checkpoint_dir) if case != "original" else None),
             "checkpoint_manifest_sha256": (_sha256(manifest) if case != "original" and
                                             manifest.exists() else None)}
+    if args.alignment == "butterfly" and case != "original":
+        signature.update({"alignment": "butterfly", "butterfly_depth": args.butterfly_depth,
+                          "butterfly_steps": args.butterfly_steps,
+                          "butterfly_lr": args.butterfly_lr,
+                          "butterfly_patience": args.butterfly_patience,
+                          "butterfly_improvement_tol": args.butterfly_improvement_tol,
+                          "butterfly_early_stopping": args.butterfly_early_stopping,
+                          "butterfly_optimizer": args.butterfly_optimizer,
+                          "butterfly_max_sweeps": args.butterfly_max_sweeps,
+                          "butterfly_sweep_tol": args.butterfly_sweep_tol})
+    return signature
 
 
 def eval_result_path(args, case, rank):
@@ -528,6 +982,27 @@ def completed_eval_matches(args, case, rank):
     if existing.get("request_signature") != wanted:
         raise ValueError(f"saved evaluation settings differ: {path}; use another OUTPUT_DIR")
     return True
+
+
+def inference_latency(model, tokenizer, iterations=3):
+    """Measure short-prompt full-model forward latency after a warmup."""
+    if tokenizer is None:
+        return None
+    inputs = tokenizer("The quick brown fox jumps over the lazy dog.",
+                       return_tensors="pt")["input_ids"]
+    device = next(model.parameters()).device
+    inputs = inputs.to(device)
+    with torch.inference_mode():
+        for _ in range(2):
+            model(input_ids=inputs)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        start = time.perf_counter()
+        for _ in range(iterations):
+            model(input_ids=inputs)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    return 1000 * (time.perf_counter() - start) / iterations
 
 
 def evaluate(args, model, tokenizer, layers):
@@ -552,6 +1027,7 @@ def evaluate(args, model, tokenizer, layers):
                             "expert_compression_ratio": routed_original / storage["actual_checkpoint_bytes"]})
     case_dir = args.output_dir / case / (f"rank_{rank}" if case in ("C", "D", "E") else "")
     case_dir.mkdir(parents=True, exist_ok=True)
+    latency_ms = inference_latency(model, tokenizer)
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     started = time.perf_counter()
@@ -567,6 +1043,7 @@ def evaluate(args, model, tokenizer, layers):
                "task": args.task, "eval_limit": args.eval_limit,
                "eval_batch_size": args.eval_batch_size, "backend": args.backend,
                "evaluation_wall_seconds": elapsed, "task_summary": summary,
+               "inference_latency_ms_per_forward": latency_ms,
                "task_results": result.get("results", {}), "storage": storage,
                "runtime": runtime,
                "gpu_process_allocated_bytes": [torch.cuda.memory_allocated(i) for i in range(torch.cuda.device_count())],
@@ -606,7 +1083,23 @@ def report(args):
                       "conflicting_bit_ratio_before", "conflicting_bit_ratio_after",
                       "alignment_iterations", "alignment_gpa_loss",
                       "alignment_orthogonality_max_abs", "alignment_roundtrip_weight_rel_l2",
-                      "alignment_norm_relative_error", "alignment_wall_seconds")
+                      "alignment_norm_relative_error", "alignment_wall_seconds",
+                      "alignment_butterfly_depth", "alignment_butterfly_angle_count",
+                      "alignment_angle_storage_bytes",
+                      "alignment_butterfly_initial_loss", "alignment_butterfly_best_loss",
+                      "alignment_butterfly_initial_cosine", "alignment_butterfly_best_cosine",
+                      "alignment_butterfly_optimization_seconds",
+                      "alignment_orthogonality_rel_fro",
+                      "alignment_frobenius_norm_preservation_error",
+                      "alignment_singular_value_preservation_error",
+                      "weight_relative_error_original",
+                      "calibration_relative_l2_error_original",
+                      "heldout_relative_l2_error_original",
+                      "bit_preservation_before_refinement",
+                      "bit_preservation_after_refinement",
+                      *(f"{name}_energy_rank_{rank}" for name in
+                        ("ordinary_svd", "activation_svd") for rank in
+                        (64, 128, 256, 512)))
             for row in all_rows:
                 key = (row["case"], int(row["rank"]))
                 grouped.setdefault(key, []).append(row)
@@ -696,7 +1189,9 @@ def report(args):
         row = {"case": case, "rank": metrics.get("rank", 0),
                "average_accuracy": task_summary["avg"],
                "average_acc_norm": task_summary["avg_norm"],
-               "evaluation_wall_seconds": metrics["evaluation_wall_seconds"]}
+               "evaluation_wall_seconds": metrics["evaluation_wall_seconds"],
+               "inference_latency_ms_per_forward": metrics.get(
+                   "inference_latency_ms_per_forward")}
         for task, acc, norm in task_summary["tasks"]:
             row[f"{task}_acc"] = acc
             row[f"{task}_acc_norm"] = norm
@@ -774,6 +1269,15 @@ def main(argv=None):
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if args.mode == "report":
+        manifest = args.checkpoint_dir / "manifest.json"
+        if manifest.exists():
+            config = json.loads(manifest.read_text())
+            if (config.get("alignment", False) != args.alignment or
+                    (args.alignment is True and config.get("alignment_block_size") !=
+                     args.alignment_block_size) or
+                    (args.alignment == "butterfly" and not
+                     _butterfly_flags_match(config, args))):
+                raise ValueError("report alignment flags do not match checkpoint manifest")
         report(args)
         return
     if args.mode == "sweep":
@@ -806,8 +1310,19 @@ def main(argv=None):
                   "--cases", ",".join(args.cases),
                   "--calibration-backend", args.calibration_backend,
                   "--hidden-cache", args.hidden_cache]
-        if args.alignment:
+        if args.alignment is True:
             common += ["--alignment", "True", "--alignment_block_size", str(args.alignment_block_size)]
+        elif args.alignment == "butterfly":
+            common += ["--alignment", "butterfly", "--butterfly_depth",
+                       str(args.butterfly_depth), "--butterfly_steps",
+                       str(args.butterfly_steps), "--butterfly_lr", str(args.butterfly_lr),
+                       "--butterfly-patience", str(args.butterfly_patience),
+                       "--butterfly-improvement-tol", str(args.butterfly_improvement_tol),
+                       "--butterfly-optimizer", args.butterfly_optimizer,
+                       "--butterfly-max-sweeps", str(args.butterfly_max_sweeps),
+                       "--butterfly-sweep-tol", str(args.butterfly_sweep_tol)]
+            if not args.butterfly_early_stopping:
+                common.append("--no-butterfly-early-stopping")
         if not args.length_bucketing:
             common.append("--no-length-bucketing")
         if args.profile:
@@ -853,8 +1368,11 @@ def main(argv=None):
             return
     if args.mode == "eval" and args.case != "original":
         config = json.loads((args.checkpoint_dir / "manifest.json").read_text())
-        if bool(config.get("alignment", False)) != args.alignment or (args.alignment and
-                config.get("alignment_block_size") != args.alignment_block_size):
+        if (config.get("alignment", False) != args.alignment or
+                (args.alignment is True and
+                 config.get("alignment_block_size") != args.alignment_block_size) or
+                (args.alignment == "butterfly" and not
+                 _butterfly_flags_match(config, args))):
             raise ValueError("evaluation alignment flags do not match checkpoint manifest")
     if args.mode == "eval" and args.resume:
         rank = args.rank
@@ -868,7 +1386,14 @@ def main(argv=None):
         if not cache_complete(args, select(args.layers, 24)):
             raise FileNotFoundError("compatible calibration and held-out covariance shards are required")
     model, tokenizer = load_model(args.model_path, args.gpu_memory_fraction)
-    layers = select(args.layers, len(model.model.layers))
+    layers = ([12] if args.mode in ("alignment-study", "alignment-compare") and args.layers == "all" else
+              select(args.layers, len(model.model.layers)))
+    if args.mode == "alignment-study":
+        alignment_study(args, model, layers)
+        return
+    if args.mode == "alignment-compare":
+        alignment_compare(args, model, layers)
+        return
     if args.mode == "calibrate":
         calibrate(args, model, tokenizer, layers)
     elif args.mode == "compress":

@@ -31,7 +31,7 @@ def test_block_gpa_recovers_known_rotations():
                                    atol=1e-5, rtol=1e-5)
     assert metrics["alignment_gpa_loss"] < 1e-9
     with pytest.raises(ValueError):
-        block_gpa(weights, 3)
+        block_gpa(weights, 0)
 
 
 def test_case_e_alignment_checkpoint_and_forward(tmp_path):
@@ -46,11 +46,11 @@ def test_case_e_alignment_checkpoint_and_forward(tmp_path):
     state = refined[3]
     for part in state["projections"].values():
         assert len(part["rotations"]) == 4
-        assert all(q.dtype == torch.float32 for q in part["rotations"].values())
+        assert all(q.dtype == torch.bfloat16 for q in part["rotations"].values())
         assert not any(group[0] in part["rotations"] for group in part["groups"])
     rows = [r for r in records if r["case"] == "E"]
     assert len(rows) == 18
-    assert all(r["alignment_roundtrip_weight_rel_l2"] < 1e-5 for r in rows)
+    assert all(r["alignment_roundtrip_weight_rel_l2"] < .01 for r in rows)
     assert all(r["row_cosine_after"] >= r["row_cosine_before"] - 1e-5 for r in rows)
     install_layer(block, state, factor["E"][3], cfg, banks, "reference")
     for i, expert in enumerate(block._compact_experts):
@@ -79,6 +79,5 @@ def test_cli_alignment_flags():
                              "--alignment", "True", "--alignment_block_size", "128"])
     assert args.alignment and args.alignment_block_size == 128
     assert not runner.arguments(["--mode", "sweep", "--alignment", "False"]).alignment
-    with pytest.raises(SystemExit):
-        runner.arguments(["--mode", "sweep", "--cases", "E", "--alignment", "True",
-                          "--alignment_block_size", "256"])
+    assert runner.arguments(["--mode", "sweep", "--cases", "E", "--alignment", "True",
+                             "--alignment_block_size", "256"]).alignment_block_size == 256

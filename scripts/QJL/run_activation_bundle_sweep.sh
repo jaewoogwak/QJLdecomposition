@@ -26,6 +26,18 @@ args=(--mode "$MODE" --model-path "$MODEL_PATH" --output-dir "$OUTPUT_DIR"
       --eval-limit "$EVAL_LIMIT" --backend "$BACKEND")
 if [[ -n "${ALIGNMENT:-}" ]]; then args+=(--alignment "$ALIGNMENT"); fi
 if [[ -n "${ALIGNMENT_BLOCK_SIZE:-}" ]]; then args+=(--alignment_block_size "$ALIGNMENT_BLOCK_SIZE"); fi
+if [[ -n "${BUTTERFLY_DEPTH:-}" ]]; then args+=(--butterfly_depth "$BUTTERFLY_DEPTH"); fi
+if [[ -n "${BUTTERFLY_STEPS:-}" ]]; then args+=(--butterfly_steps "$BUTTERFLY_STEPS"); fi
+if [[ -n "${BUTTERFLY_LR:-}" ]]; then args+=(--butterfly_lr "$BUTTERFLY_LR"); fi
+if [[ -n "${BUTTERFLY_OPTIMIZER:-}" ]]; then args+=(--butterfly-optimizer "$BUTTERFLY_OPTIMIZER"); fi
+if [[ -n "${BUTTERFLY_MAX_SWEEPS:-}" ]]; then args+=(--butterfly-max-sweeps "$BUTTERFLY_MAX_SWEEPS"); fi
+if [[ -n "${BUTTERFLY_SWEEP_TOL:-}" ]]; then args+=(--butterfly-sweep-tol "$BUTTERFLY_SWEEP_TOL"); fi
+if [[ -n "${BUTTERFLY_PATIENCE:-}" ]]; then args+=(--butterfly-patience "$BUTTERFLY_PATIENCE"); fi
+if [[ -n "${BUTTERFLY_IMPROVEMENT_TOL:-}" ]]; then args+=(--butterfly-improvement-tol "$BUTTERFLY_IMPROVEMENT_TOL"); fi
+if [[ "${BUTTERFLY_EARLY_STOPPING:-1}" == 0 ]]; then args+=(--no-butterfly-early-stopping); fi
+if [[ -n "${STUDY_LRS:-}" ]]; then args+=(--study-lrs "$STUDY_LRS"); fi
+if [[ -n "${STUDY_DEPTHS:-}" ]]; then args+=(--study-depths "$STUDY_DEPTHS"); fi
+if [[ -n "${STUDY_METHODS:-}" ]]; then args+=(--study-methods "$STUDY_METHODS"); fi
 if [[ "${RESUME:-0}" == 1 ]]; then args+=(--resume); fi
 if [[ -n "${RANK:-}" ]]; then args+=(--rank "$RANK"); fi
 if [[ -n "${RANKS:-}" ]]; then args+=(--ranks "$RANKS"); fi

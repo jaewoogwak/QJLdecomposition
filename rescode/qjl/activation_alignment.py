@@ -1,12 +1,14 @@
 """Block-wise row-normalized orthogonal alignment for activation bundles."""
 import itertools
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from .base_bundle_model import BundledBaseExpert
+from .activation_butterfly import ButterflyRotation, apply_butterfly
 
-ALIGNMENT_MAX_ITERATIONS = 10
-ALIGNMENT_TOL = 1e-6
+ALIGNMENT_MAX_ITERATIONS = 20
+ALIGNMENT_TOL = 1e-5
 
 
 def right_rotate(x, q):
@@ -14,47 +16,102 @@ def right_rotate(x, q):
     if q is None:
         return x
     b = q.shape[-1]
-    if q.ndim != 3 or q.shape[-2] != b or q.shape[0] * b != x.shape[-1]:
+    n = x.shape[-1]
+    full, tail = divmod(n, b)
+    if q.ndim != 3 or q.shape[-2] != b or q.shape[0] != full + bool(tail):
         raise ValueError("alignment blocks do not match input dimension")
-    return torch.einsum("...bi,bij->...bj",
-                        x.float().reshape(*x.shape[:-1], -1, b), q.float()).reshape(x.shape)
+    pieces = []
+    if full:
+        pieces.append(torch.einsum("...bi,bij->...bj",
+                      x[..., :full * b].float().reshape(*x.shape[:-1], full, b),
+                      q[:full].float()).reshape(*x.shape[:-1], full * b))
+    if tail:
+        pieces.append(x[..., full * b:].float() @ q[full, :tail, :tail].float())
+    return torch.cat(pieces, dim=-1)
 
 
 def rotate_covariance(c, q):
     if q is None:
         return c
-    result = right_rotate(right_rotate(c, q).T, q).T
+    result = rotate_rows(rotate_rows(c, q).T, q).T
     return (result + result.T) * .5
+
+
+def rotate_rows(x, rotation, inverse=False):
+    if rotation is None:
+        return x
+    if isinstance(rotation, dict):
+        if rotation.get("type") != "butterfly":
+            raise ValueError("unknown alignment rotation format")
+        return apply_butterfly(x.float(), rotation["angles"], inverse=inverse)
+    return right_rotate(x, rotation.transpose(-1, -2) if inverse else rotation)
 
 
 @torch.no_grad()
 def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
               tol=ALIGNMENT_TOL):
-    """Full-row normalization, independent block GPA, anchor gauge Q_0=I."""
-    if len(weights) < 2 or block_size < 1 or max_iterations < 1:
+    """Fit FP32 block GPA, using an identity-padded final partial block."""
+    if len(weights) < 2 or block_size < 1 or max_iterations < 1 or tol < 0:
         raise ValueError("invalid alignment group, block size or iteration count")
     m, n = weights[0].shape
-    if n % block_size or any(w.shape != (m, n) for w in weights):
-        raise ValueError("alignment block size must divide each projection input dimension")
+    if any(w.shape != (m, n) for w in weights):
+        raise ValueError("alignment weights must have the same shape")
     b = block_size
-    z = torch.stack([F.normalize(w.float(), dim=1, eps=1e-12)
-                     for w in weights]).reshape(len(weights), m, n // b, b)
-    z = z.permute(0, 2, 1, 3).contiguous()
-    center = z[0]
-    previous = None
-    for iteration in range(max_iterations):
-        u, _, vh = torch.linalg.svd(z.transpose(-1, -2) @ center,
-                                    full_matrices=False)
-        q = u @ vh
-        aligned = z @ q
-        center = aligned.mean(0)
-        loss = float((aligned - center).square().sum() / z.square().sum().clamp_min(1e-30))
-        if previous is not None and abs(previous - loss) <= tol:
-            break
-        previous = loss
-    q = q @ q[0].transpose(-1, -2)
-    return [None] + [q[i].contiguous() for i in range(1, len(weights))], {
-        "alignment_iterations": iteration + 1, "alignment_gpa_loss": loss}
+    z_all = torch.stack([F.normalize(w.float(), dim=1, eps=1e-12)
+                         for w in weights])
+    full, tail = divmod(n, b)
+    groups = []
+    if full:
+        groups.append(z_all[..., :full * b].reshape(len(weights), m, full, b)
+                      .permute(0, 2, 1, 3).contiguous())
+    if tail:
+        groups.append(z_all[..., full * b:].unsqueeze(1))
+    total = z_all.square().sum().clamp_min(1e-30)
+    blocks = []
+    final_numerator = initial_numerator = 0.
+    iterations = []
+    relative_changes = []
+    converged_all = True
+    for z in groups:
+        block_total = z.square().sum().clamp_min(1e-30)
+        initial_center = z.mean(0)
+        initial_numerator += float((z - initial_center).square().sum())
+        center = z[0]
+        previous = None
+        converged = False
+        relative_change = None
+        for iteration in range(max_iterations):
+            u, _, vh = torch.linalg.svd(z.transpose(-1, -2) @ center,
+                                        full_matrices=False)
+            q = u @ vh
+            aligned = z @ q
+            center = aligned.mean(0)
+            loss = float((aligned - center).square().sum() / block_total)
+            if previous is not None:
+                relative_change = abs(previous - loss) / max(abs(previous), 1e-12)
+                if relative_change <= tol:
+                    converged = True
+                    break
+            previous = loss
+        q = q @ q[0].transpose(-1, -2)
+        if q.shape[-1] < b:
+            padded = torch.eye(b, device=q.device, dtype=q.dtype).expand(
+                len(weights), z.shape[1], b, b).clone()
+            padded[..., :q.shape[-1], :q.shape[-1]] = q
+            q = padded
+        blocks.append(q)
+        final_numerator += loss * float(block_total)
+        iterations.append(iteration + 1)
+        if relative_change is not None:
+            relative_changes.append(relative_change)
+        converged_all &= converged
+    rotations = torch.cat(blocks, dim=1)
+    return [None] + [rotations[i].contiguous() for i in range(1, len(weights))], {
+        "alignment_iterations": max(iterations),
+        "alignment_gpa_loss": final_numerator / float(total),
+        "alignment_initial_objective": initial_numerator / float(total),
+        "alignment_objective_relative_change": max(relative_changes, default=None),
+        "alignment_converged": converged_all}
 
 
 def similarity_metrics(weights, signs, suffix):
@@ -71,15 +128,73 @@ def similarity_metrics(weights, signs, suffix):
                       .all(0).float().mean())
     ones = torch.stack(signs).sum(0, dtype=torch.int16)
     majority_preservation = float(torch.maximum(ones, len(signs) - ones).float().mean() / len(signs))
-    return {"majority_bit_preservation_" + suffix: majority_preservation,
+    result = {"majority_bit_preservation_" + suffix: majority_preservation,
             "matrix_cosine_" + suffix: float(matrix_cos.mean()),
             "row_cosine_" + suffix: float(row_cos.mean()),
+            "row_cosine_std_" + suffix: float(row_cos.std(unbiased=False)),
             "row_cosine_p10_" + suffix: float(torch.quantile(row_cos, .10)),
             "row_cosine_p50_" + suffix: float(torch.quantile(row_cos, .50)),
             "row_cosine_p90_" + suffix: float(torch.quantile(row_cos, .90)),
             "pairwise_bit_agreement_" + suffix: pair_agree,
             "unanimous_bit_ratio_" + suffix: unanimous,
             "conflicting_bit_ratio_" + suffix: 1. - unanimous}
+    for percentile in (0, 25, 75, 100):
+        result[f"row_cosine_p{percentile}_{suffix}"] = float(
+            torch.quantile(row_cos, percentile / 100))
+    return result
+
+
+def rotation_metrics(weight, q_fp32, q_stored, calibration=None, heldout=None):
+    """Measure GPA FP32 and stored-block numerical effects separately."""
+    weight = weight.float()
+    identity = torch.eye(q_fp32.shape[-1], device=q_fp32.device)
+    result = {}
+    for label, q in (("fp32", q_fp32), ("stored", q_stored.float())):
+        aligned = right_rotate(weight, q)
+        reconstructed = right_rotate(aligned, q.transpose(-1, -2))
+        gram = q.transpose(-1, -2) @ q - identity
+        result[f"alignment_{label}_orthogonality_rel_fro"] = float(
+            gram.norm() / math.sqrt(weight.shape[-1]))
+        result[f"alignment_{label}_energy_ratio"] = float(
+            aligned.square().sum() / weight.square().sum().clamp_min(1e-30))
+        result[f"alignment_{label}_roundtrip_weight_rel_l2"] = float(
+            (reconstructed - weight).norm() / weight.norm().clamp_min(1e-30))
+        for split, covariance in (("calibration", calibration), ("heldout", heldout)):
+            if covariance is not None:
+                difference = weight - reconstructed
+                numerator = (difference @ covariance * difference).sum().clamp_min(0)
+                denominator = (weight @ covariance * weight).sum().clamp_min(1e-30)
+                result[f"alignment_{label}_{split}_output_rel_l2"] = math.sqrt(
+                    float(numerator / denominator))
+    # Names used by the existing Case E report.
+    result["alignment_bf16_roundtrip_weight_rel_l2"] = result[
+        "alignment_stored_roundtrip_weight_rel_l2"]
+    result["alignment_bf16_energy_ratio"] = result["alignment_stored_energy_ratio"]
+    return result
+
+
+def spectrum_retention(singular, source_energy, prefix,
+                       ranks=(32, 64, 128, 256, 512)):
+    return {f"{prefix}_energy_rank_{rank}": float(
+        singular[:rank].square().sum() / max(float(source_energy), 1e-30))
+        for rank in ranks if rank <= singular.numel()}
+
+
+def original_space_metrics(weight, aligned_approximation, rotation,
+                           calibration=None, heldout=None):
+    weight = weight.float()
+    effective = rotate_rows(aligned_approximation.float(), rotation, inverse=True)
+    difference = weight - effective
+    result = {"weight_relative_error_original": float(
+        difference.norm() / weight.norm().clamp_min(1e-30))}
+    for split, covariance in (("calibration", calibration), ("heldout", heldout)):
+        if covariance is not None:
+            numerator = (difference @ covariance * difference).sum().clamp_min(0)
+            denominator = (weight @ covariance * weight).sum().clamp_min(1e-30)
+            loss = float(numerator / denominator)
+            result[f"{split}_activation_loss_original"] = loss
+            result[f"{split}_relative_l2_error_original"] = math.sqrt(loss)
+    return result
 
 
 class BlockRotation(nn.Module):
@@ -95,8 +210,10 @@ class AlignedBundledBaseExpert(BundledBaseExpert):
     """Both base and residual factors are in aligned coordinates."""
     def __init__(self, bases, corrections, backend, rotations):
         super().__init__(bases, corrections, backend)
-        self.rotations = nn.ModuleDict({key: BlockRotation(q)
-                                       for key, q in rotations.items()})
+        self.rotations = nn.ModuleDict({
+            key: (ButterflyRotation(value["angles"], bases[key].input_dim)
+                  if isinstance(value, dict) else BlockRotation(value))
+            for key, value in rotations.items()})
 
     def _projection(self, key, x, z=None):
         if key in self.rotations:

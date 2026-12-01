@@ -16,9 +16,11 @@ import torch
 
 from .base_bundle_analysis import optimized_scale
 from .activation_alignment import (AlignedBundledBaseExpert, block_gpa,
-                                   right_rotate, rotate_covariance, similarity_metrics,
+                                   right_rotate, rotate_rows, rotate_covariance,
+                                   similarity_metrics,
                                    rotation_metrics, original_space_metrics,
                                    spectrum_retention)
+from .activation_butterfly import (fit_joint_butterfly, butterfly_diagnostics)
 from .base_bundle_model import BundledBaseExpert, LowRankCorrection
 from .codebook_model import bank_for
 from .core import PackedResidual, pack_signs, unpack_signs
@@ -261,7 +263,7 @@ def _svd_seed(config, layer, key, expert_id, case, rank):
 
 @torch.no_grad()
 def compress_layer(block, layer, calibration, config, banks, heldout=None, profile=None,
-                   progress=None):
+                   progress=None, alignment_history=None):
     """Compress one layer; covariance and original weights die with this call."""
     n_experts = len(block.experts)
     k = config["group_size"]
@@ -272,6 +274,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         raise ValueError("rank must be nonnegative")
     max_rank = max(ranks)
     alignment = config.get("alignment", False)
+    is_butterfly = alignment == "butterfly"
     if alignment and config["cases"] != ["E"]:
         raise ValueError("alignment compression supports case E only")
     base = {case: {"format": FORMAT, "layer": layer, "case": case, "projections": {}}
@@ -297,7 +300,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         if started is not None:
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
-            profile[name] = profile.get(name, 0.) + time.perf_counter() - started
+            elapsed = time.perf_counter() - started
+            profile[name] = profile.get(name, 0.) + elapsed
+            return elapsed
+        return 0.
 
     for key, attr in PROJECTIONS.items():
         if progress is not None:
@@ -346,9 +352,35 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             if alignment:
                 alignment_started = stage_start()
                 align_wall = time.perf_counter()
+                diagnostics_started = stage_start()
                 align_metrics.update(similarity_metrics(w, members_sign, "before"))
-                rotation_fp32, gpa_metrics = block_gpa(w, config["alignment_block_size"])
-                align_metrics.update(gpa_metrics)
+                stage_end("alignment_diagnostics_seconds", diagnostics_started)
+                if is_butterfly:
+                    angles, fit_metrics, history = fit_joint_butterfly(
+                        w, depth=config["butterfly_depth"],
+                        steps=config["butterfly_steps"], lr=config["butterfly_lr"],
+                        patience=config.get("butterfly_patience", 50),
+                        improvement_tol=config.get("butterfly_improvement_tol", 1e-5),
+                        early_stopping=config.get("butterfly_early_stopping", True),
+                        optimizer=config.get("butterfly_optimizer", "adam"),
+                        max_sweeps=config.get("butterfly_max_sweeps", 50),
+                        sweep_tol=config.get("butterfly_sweep_tol", 1e-5),
+                        profile=profile is not None,
+                        label=f"L{layer} {key} G{group_id + 1}/{len(groups)}")
+                    if profile is not None:
+                        for field in ("butterfly_forward_seconds", "butterfly_loss_seconds",
+                                      "butterfly_backward_seconds",
+                                      "butterfly_optimizer_update_seconds",
+                                      "butterfly_coordinate_update_seconds"):
+                            profile[field] = profile.get(field, 0.) + fit_metrics.get(field, 0.)
+                    rotation_fp32 = [{"type": "butterfly", "angles": angle}
+                                     for angle in angles]
+                    if alignment_history is not None:
+                        alignment_history[f"{layer}/{key}/{group_id}"] = history
+                else:
+                    rotation_fp32, fit_metrics = block_gpa(w, config["alignment_block_size"])
+                align_metrics.update(fit_metrics)
+                diagnostics_started = stage_start()
                 original_w = w
                 original_c = [(entry["covariance"].to(g.device).float() if entry is not None and
                                entry.get("count", 0) else torch.eye(cols, device=g.device))
@@ -361,10 +393,11 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 # Fit the rotation in FP32, then use the actually stored BF16
                 # blocks for compression and inference. This exposes the
                 # quantization error instead of hiding it in aligned metrics.
-                rotation = [qi.to(torch.bfloat16) if qi is not None else None
-                            for qi in rotation_fp32]
-                fp32_w = [right_rotate(wi, qi) for wi, qi in zip(w, rotation_fp32)]
-                w = [right_rotate(wi, qi) for wi, qi in zip(w, rotation)]
+                rotation = (rotation_fp32 if is_butterfly else
+                            [qi.to(torch.bfloat16) if qi is not None else None
+                             for qi in rotation_fp32])
+                fp32_w = [rotate_rows(wi, qi) for wi, qi in zip(w, rotation_fp32)]
+                w = [rotate_rows(wi, qi) for wi, qi in zip(w, rotation)]
                 members_sign = [torch.cat([(wi[start:start + config["row_chunk"]].to(g.dtype) @ g >= 0)
                                            for start in range(0, rows, config["row_chunk"])])
                                 for wi in w]
@@ -374,27 +407,38 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 for local, (expert_id, wi, original, qi, qi_fp32) in enumerate(
                         zip(members, w, original_w, rotation, rotation_fp32)):
                     if qi is not None:
-                        q_cpu = qi.cpu()
+                        q_cpu = ({"type": "butterfly", "angles": qi["angles"].cpu()}
+                                 if is_butterfly else qi.cpu())
                         for part in parts_e.values():
                             part["rotations"][expert_id] = q_cpu
-                    else:
+                    elif not is_butterfly:
                         identity = torch.eye(config["alignment_block_size"], device=g.device)
                         qi_fp32 = identity.expand(
                             (cols + config["alignment_block_size"] - 1) //
                             config["alignment_block_size"], -1, -1)
                         qi = qi_fp32.to(torch.bfloat16)
-                    metrics = rotation_metrics(original, qi_fp32, qi,
-                                               original_c[local], original_held_c[local])
-                    metrics.update({
-                        "alignment_orthogonality_max_abs": float((
-                            qi.float().transpose(-1, -2) @ qi.float() -
-                            torch.eye(qi.shape[-1], device=qi.device)).abs().max()),
-                        "alignment_roundtrip_weight_rel_l2": metrics[
-                            "alignment_bf16_roundtrip_weight_rel_l2"],
-                        "alignment_norm_relative_error": abs(metrics[
-                            "alignment_bf16_energy_ratio"] ** .5 - 1.)})
+                    if is_butterfly:
+                        metrics = butterfly_diagnostics(original, qi["angles"],
+                                                        original_c[local],
+                                                        original_held_c[local])
+                        metrics["alignment_angle_storage_bytes"] = (
+                            qi["angles"].numel() * qi["angles"].element_size())
+                        metrics["alignment_norm_relative_error"] = metrics[
+                            "alignment_frobenius_norm_preservation_error"]
+                    else:
+                        metrics = rotation_metrics(original, qi_fp32, qi,
+                                                   original_c[local], original_held_c[local])
+                        metrics.update({
+                            "alignment_orthogonality_max_abs": float((
+                                qi.float().transpose(-1, -2) @ qi.float() -
+                                torch.eye(qi.shape[-1], device=qi.device)).abs().max()),
+                            "alignment_roundtrip_weight_rel_l2": metrics[
+                                "alignment_bf16_roundtrip_weight_rel_l2"],
+                            "alignment_norm_relative_error": abs(metrics[
+                                "alignment_bf16_energy_ratio"] ** .5 - 1.)})
                     individual_alignment[local] = metrics
                 del fp32_w, signs_fp32
+                stage_end("alignment_diagnostics_seconds", diagnostics_started)
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 align_metrics["alignment_wall_seconds"] = time.perf_counter() - align_wall
@@ -407,7 +451,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     c_i = (original_c[local] if alignment else
                            (entry["covariance"].to(g.device).float() if entry is not None and
                             entry.get("count", 0) else torch.eye(cols, device=g.device)))
+                    transform_started = stage_start()
                     c_i = rotate_covariance(c_i, rotation[local])
+                    stage_end("covariance_transformation_seconds", transform_started)
                     cg_i = c_i @ g32
                     eig_started = stage_start()
                     roots_i = (regularized_roots(c_i, config["ridge"])
@@ -466,7 +512,11 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         niter=config.get("svd_niter", 2),
                         seed=_svd_seed(config, layer, key, expert_id, case, max_rank),
                         return_source_energy=True)
-                    stage_end(f"svd_{case}_seconds", svd_started)
+                    svd_seconds = stage_end(f"svd_{case}_seconds", svd_started)
+                    if case == "D":
+                        if profile is not None:
+                            profile["activation_aware_residual_svd_seconds"] = (
+                                profile.get("activation_aware_residual_svd_seconds", 0.) + svd_seconds)
                     f[case].append((u, v))
                     source_energies[(case, local)] = float(spectrum_energy)
                     spectra[f"{key}_{expert_id}_{case}"] = singular.cpu().numpy()
@@ -533,6 +583,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         geometry=geometry)
                     refine_wall_seconds = time.perf_counter() - refine_wall_started
                     stage_end("bit_refinement_seconds", refine_started)
+                    reoptimization_started = stage_start()
                     unscaled = unscaled_base(refined_code, g)
                     refined_scale = [optimized_scale(wi - ui.float() @ vi.float(), unscaled, ci)
                                      for wi, ci, (ui, vi) in zip(w, c, d_factors)]
@@ -546,13 +597,17 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             roots=roots[local], niter=config.get("svd_niter", 2),
                             seed=_svd_seed(config, layer, key, expert_id, "E", rank),
                             return_source_energy=True)
-                        stage_end("svd_E_seconds", svd_started)
+                        svd_seconds = stage_end("svd_E_seconds", svd_started)
+                        if profile is not None:
+                            profile["activation_aware_residual_svd_seconds"] = (
+                                profile.get("activation_aware_residual_svd_seconds", 0.) + svd_seconds)
                         before = activation_loss(w[local], scales["B"][local][:, None] *
                             unscaled_base(aware, g) + d_factors[local][0].float() @ d_factors[local][1].float(), c[local])
                         after = activation_loss(w[local], refined_scale[local][:, None] * unscaled +
                                                 u.float() @ v.float(), c[local])
                         proposal.append((u, v, energy, before, after, singular,
                                          float(source_energy)))
+                    stage_end("residual_reoptimization_seconds", reoptimization_started)
                     rollback = sum(item[4] for item in proposal) > sum(item[3] for item in proposal) + 1e-8
                     parts_e[rank]["sketches"][group_id] = pack_signs(aware if rollback else refined_code).cpu()
                     for local, expert_id in enumerate(members):
@@ -683,8 +738,13 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
             bases[key] = PackedResidual(shared[key][part["group_id"][expert_id]],
                 part["scales"][expert_id].to(device), cols, bank.d, bank, backend)
             if expert_id in part.get("rotations", {}):
-                rotations[key] = part["rotations"][expert_id].to(device)
-            if config.get("alignment", False):
+                stored = part["rotations"][expert_id]
+                rotations[key] = ({"type": "butterfly", "angles": stored["angles"].to(device)}
+                                  if isinstance(stored, dict) else stored.to(device))
+            if config.get("alignment") == "butterfly":
+                if key not in rotations or rotations[key]["angles"].dtype != torch.float32:
+                    raise ValueError("missing or invalid butterfly angles")
+            elif config.get("alignment", False):
                 anchor = part["groups"][part["group_id"][expert_id]][0]
                 if (expert_id != anchor) != (key in rotations):
                     raise ValueError("missing or unexpected alignment rotation")
@@ -733,7 +793,7 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
     if rank is None:
         rank = max(config.get("ranks", [config["rank"]]))
     disk = (root / "manifest.json").stat().st_size
-    sketch = scales = lowrank = rotation_bytes = count = 0
+    sketch = scales = lowrank = rotation_bytes = count = angle_count = 0
     for layer in config["layers"]:
         path = (root / f"base_E_r{rank}_layer_{layer}.pt" if case == "E" else
                 root / f"base_{'A' if case == 'A' else 'B'}_layer_{layer}.pt")
@@ -744,7 +804,11 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
             count += len(part["scales"]) * rows * cols
             sketch += sum(t.numel() * t.element_size() for t in part["sketches"].values())
             scales += sum(t.numel() * t.element_size() for t in part["scales"].values())
-            rotation_bytes += sum(t.numel() * t.element_size() for t in part.get("rotations", {}).values())
+            for value in part.get("rotations", {}).values():
+                tensor = value["angles"] if isinstance(value, dict) else value
+                rotation_bytes += tensor.numel() * tensor.element_size()
+                if isinstance(value, dict):
+                    angle_count += tensor.numel()
         if case in ("C", "D", "E"):
             path = root / f"factor_{case}_r{rank}_layer_{layer}.pt"
             factors = torch.load(path, map_location="cpu", weights_only=False)
@@ -754,6 +818,7 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
                            for t in expert.values())
     return {"shared_sketch_bytes": sketch, "row_scale_bytes": scales,
             "lowrank_residual_bytes": lowrank, "alignment_bytes": rotation_bytes,
+            "alignment_parameter_count": angle_count,
             "alignment_bpw": 8 * rotation_bytes / count,
             "actual_checkpoint_bytes": disk,
             "metadata_and_container_bytes": disk - sketch - scales - lowrank - rotation_bytes,

@@ -405,6 +405,46 @@ versioned. The report and tabular metrics do not require them.
 
 ## Activation-aware grouped QJL Base and residual ablations
 
+### Joint orthogonal Butterfly alignment for Case E
+
+Case E also supports `--alignment butterfly` with `--butterfly-depth 1` or `2`.
+Each expert in a fixed similarity group learns its own FP32 Givens angles;
+all experts are optimized jointly and none is held fixed. The 11 stages pair
+coordinates at distances 1 through 1024. Gate/Up use 11,264 angles per
+Butterfly; Down uses 7,104 valid pairs without padding or cropping. Inference
+applies the inverse stages to the input before both the shared QJL base and
+the expert residual factor. Checkpoints store angles only, with no dense Q.
+
+Set `--butterfly-steps` (default 700), `--butterfly-lr` (default 0.01),
+`--butterfly-patience` (default 50), and `--butterfly-improvement-tol`
+(default 1e-5) to change optimization. FP32 Adam uses CosineAnnealingLR and
+zero weight decay; the best measured angles are restored. The separate
+`--mode alignment-study` compares depths 1/2 and learning rates
+0.001/0.01/0.05 on layer 12 without compression or evaluation. Use separate
+output directories for the unaligned,
+depth-1, and depth-2 runs, while sharing the same calibration cache and seeds.
+Each Butterfly run records optimization history per layer, alignment and
+compression metrics, checkpoint bytes, inference latency, and resident GPU
+memory. The exact commands for all three full Case E runs are in
+[ALIGNMENT_EXPERIMENT.md](scripts/QJL/ALIGNMENT_EXPERIMENT.md). Full benchmark
+evaluation is run only when the user invokes those commands.
+
+Butterfly now also supports `--butterfly-optimizer coordinate` with
+`--butterfly-max-sweeps 50 --butterfly-sweep-tol 1e-5`. The default Adam path
+uses batched expert rotations and a normalized Frobenius loss. Use
+`--mode alignment-compare` to compare historical Adam, batched Adam, and
+coordinate ascent on layer 12 before a full compression run. This mode saves
+per-step histories, checkpoint-step bit metrics, timing profiles, and runtime
+convergence plots without running Case E compression or evaluation. The
+commands and shape-matched synthetic timings are in the experiment guide.
+
+Server GPU validation: the full test suite completed with `202 passed,
+20 subtests passed, 1 warning`. The focused Butterfly, GPA, and no-alignment
+tests in `tests/test_activation_butterfly.py`,
+`tests/test_activation_alignment.py`, and `tests/test_activation_bundle.py`
+completed with `48 passed`, including scheduler, early stopping, best-angle
+restoration, coordinate ascent, and alignment comparison resume checks.
+
 ### Optional block-wise GPA alignment for Case E
 
 Case E supports `--alignment True --alignment_block_size 128` (hyphenated
