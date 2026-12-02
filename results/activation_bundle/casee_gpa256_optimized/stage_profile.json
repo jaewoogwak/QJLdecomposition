@@ -1,0 +1,692 @@
+{
+  "calibration": {
+    "backend": "layerwise",
+    "hidden_cache": "gpu",
+    "layers": [
+      {
+        "split": "calibration",
+        "layer": 0,
+        "covariance_reused": false,
+        "forward_seconds": 3.774880558019504,
+        "hidden_cache_seconds": 5.9998128563165665e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.5302852446101606,
+        "covariance_transfer_seconds": 0.8669695309363306,
+        "gpu_peak_allocated_bytes": [
+          31060349440
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 0,
+        "covariance_reused": false,
+        "forward_seconds": 0.8155298461206257,
+        "hidden_cache_seconds": 9.410548955202103e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10704576007649302,
+        "covariance_transfer_seconds": 0.8525052459444851,
+        "gpu_peak_allocated_bytes": [
+          31103307776
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 1,
+        "covariance_reused": false,
+        "forward_seconds": 3.2770521899219602,
+        "hidden_cache_seconds": 3.766431473195553e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.43326799995079635,
+        "covariance_transfer_seconds": 0.15150094497948885,
+        "gpu_peak_allocated_bytes": [
+          31457283072
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 1,
+        "covariance_reused": false,
+        "forward_seconds": 0.8234740037005395,
+        "hidden_cache_seconds": 1.0099727660417557e-05,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10782316805794835,
+        "covariance_transfer_seconds": 0.1593564108479768,
+        "gpu_peak_allocated_bytes": [
+          31490042368
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 2,
+        "covariance_reused": false,
+        "forward_seconds": 3.2962964004836977,
+        "hidden_cache_seconds": 4.0064333006739616e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.43110547207295896,
+        "covariance_transfer_seconds": 0.16241406509652734,
+        "gpu_peak_allocated_bytes": [
+          31463739392
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 2,
+        "covariance_reused": false,
+        "forward_seconds": 0.8392623064573854,
+        "hidden_cache_seconds": 9.0794637799263e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10951027204468847,
+        "covariance_transfer_seconds": 0.10502488585188985,
+        "gpu_peak_allocated_bytes": [
+          31496739328
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 3,
+        "covariance_reused": false,
+        "forward_seconds": 3.3491098310332745,
+        "hidden_cache_seconds": 3.832625225186348e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4360376320723444,
+        "covariance_transfer_seconds": 0.1483315909281373,
+        "gpu_peak_allocated_bytes": [
+          31472865792
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 3,
+        "covariance_reused": false,
+        "forward_seconds": 0.8428377213422209,
+        "hidden_cache_seconds": 1.3709533959627151e-05,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10882144006714224,
+        "covariance_transfer_seconds": 0.175421993015334,
+        "gpu_peak_allocated_bytes": [
+          31504821760
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 4,
+        "covariance_reused": false,
+        "forward_seconds": 3.3280706682708114,
+        "hidden_cache_seconds": 3.793090581893921e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4351334720402956,
+        "covariance_transfer_seconds": 0.16065003722906113,
+        "gpu_peak_allocated_bytes": [
+          31471342080
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 4,
+        "covariance_reused": false,
+        "forward_seconds": 0.8316546729765832,
+        "hidden_cache_seconds": 1.0030344128608704e-05,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.108182432025671,
+        "covariance_transfer_seconds": 0.15175293595530093,
+        "gpu_peak_allocated_bytes": [
+          31502881280
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 5,
+        "covariance_reused": false,
+        "forward_seconds": 3.306039598537609,
+        "hidden_cache_seconds": 3.733811900019646e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.43616956811770796,
+        "covariance_transfer_seconds": 0.15061944094486535,
+        "gpu_peak_allocated_bytes": [
+          31470680064
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 5,
+        "covariance_reused": false,
+        "forward_seconds": 0.827713755890727,
+        "hidden_cache_seconds": 8.971430361270905e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10808921596035362,
+        "covariance_transfer_seconds": 0.15639675804413855,
+        "gpu_peak_allocated_bytes": [
+          31502225920
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 6,
+        "covariance_reused": false,
+        "forward_seconds": 3.3092591625172645,
+        "hidden_cache_seconds": 3.770878538489342e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.43041107204183937,
+        "covariance_transfer_seconds": 0.12567085796035826,
+        "gpu_peak_allocated_bytes": [
+          31471105536
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 6,
+        "covariance_reused": false,
+        "forward_seconds": 0.8390570534393191,
+        "hidden_cache_seconds": 9.709270671010017e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.11000064002349973,
+        "covariance_transfer_seconds": 0.14679142413660884,
+        "gpu_peak_allocated_bytes": [
+          31503447040
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 7,
+        "covariance_reused": false,
+        "forward_seconds": 3.271987989312038,
+        "hidden_cache_seconds": 3.7840334698557854e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.42942707185074686,
+        "covariance_transfer_seconds": 0.15054220100864768,
+        "gpu_peak_allocated_bytes": [
+          31470587904
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 7,
+        "covariance_reused": false,
+        "forward_seconds": 0.8257160650100559,
+        "hidden_cache_seconds": 9.870389476418495e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10838819201476872,
+        "covariance_transfer_seconds": 0.10681505315005779,
+        "gpu_peak_allocated_bytes": [
+          31499064320
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 8,
+        "covariance_reused": false,
+        "forward_seconds": 3.2483399680349976,
+        "hidden_cache_seconds": 4.1024526581168175e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4286801279895008,
+        "covariance_transfer_seconds": 0.17756728292442858,
+        "gpu_peak_allocated_bytes": [
+          31469211136
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 8,
+        "covariance_reused": false,
+        "forward_seconds": 0.8122095358557999,
+        "hidden_cache_seconds": 9.35024581849575e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10682729601114989,
+        "covariance_transfer_seconds": 0.15600188495591283,
+        "gpu_peak_allocated_bytes": [
+          31502839296
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 9,
+        "covariance_reused": false,
+        "forward_seconds": 3.277958213817328,
+        "hidden_cache_seconds": 3.933161497116089e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4280074239373207,
+        "covariance_transfer_seconds": 0.2659846630413085,
+        "gpu_peak_allocated_bytes": [
+          31474221056
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 9,
+        "covariance_reused": false,
+        "forward_seconds": 0.8258447479456663,
+        "hidden_cache_seconds": 9.558862075209618e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10726553590968252,
+        "covariance_transfer_seconds": 0.12109759799204767,
+        "gpu_peak_allocated_bytes": [
+          31503628288
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 10,
+        "covariance_reused": false,
+        "forward_seconds": 3.2427420020103455,
+        "hidden_cache_seconds": 4.195515066385269e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.42491129609569905,
+        "covariance_transfer_seconds": 0.2712051160633564,
+        "gpu_peak_allocated_bytes": [
+          31475724800
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 10,
+        "covariance_reused": false,
+        "forward_seconds": 0.8158803810365498,
+        "hidden_cache_seconds": 9.200302883982658e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10717939200624824,
+        "covariance_transfer_seconds": 0.1572488509118557,
+        "gpu_peak_allocated_bytes": [
+          31506287616
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 11,
+        "covariance_reused": false,
+        "forward_seconds": 3.325696860672906,
+        "hidden_cache_seconds": 3.8335565477609634e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.43191891204938293,
+        "covariance_transfer_seconds": 0.7157406171318144,
+        "gpu_peak_allocated_bytes": [
+          31470473216
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 11,
+        "covariance_reused": false,
+        "forward_seconds": 0.8210898670367897,
+        "hidden_cache_seconds": 9.580515325069427e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10757292799651623,
+        "covariance_transfer_seconds": 0.2073640280868858,
+        "gpu_peak_allocated_bytes": [
+          31504429568
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 12,
+        "covariance_reused": false,
+        "forward_seconds": 3.257809064583853,
+        "hidden_cache_seconds": 3.764708526432514e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.42613184011168775,
+        "covariance_transfer_seconds": 0.16043387609533966,
+        "gpu_peak_allocated_bytes": [
+          31470322688
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 12,
+        "covariance_reused": false,
+        "forward_seconds": 0.8164566736668348,
+        "hidden_cache_seconds": 9.819865226745605e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10754217597469687,
+        "covariance_transfer_seconds": 0.2503512219991535,
+        "gpu_peak_allocated_bytes": [
+          31502980096
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 13,
+        "covariance_reused": false,
+        "forward_seconds": 3.2457138197496533,
+        "hidden_cache_seconds": 4.065199755132198e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4272493763640523,
+        "covariance_transfer_seconds": 0.16572312987409532,
+        "gpu_peak_allocated_bytes": [
+          31462437376
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 13,
+        "covariance_reused": false,
+        "forward_seconds": 0.8199479177128524,
+        "hidden_cache_seconds": 9.562354534864426e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10803062407672405,
+        "covariance_transfer_seconds": 0.22654990386217833,
+        "gpu_peak_allocated_bytes": [
+          31494869504
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 14,
+        "covariance_reused": false,
+        "forward_seconds": 3.2425044211558998,
+        "hidden_cache_seconds": 3.670784644782543e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4245233279019594,
+        "covariance_transfer_seconds": 0.18882484384812415,
+        "gpu_peak_allocated_bytes": [
+          31469366784
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 14,
+        "covariance_reused": false,
+        "forward_seconds": 0.8218948480207473,
+        "hidden_cache_seconds": 1.0698800906538963e-05,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10738361595198512,
+        "covariance_transfer_seconds": 0.1438362910412252,
+        "gpu_peak_allocated_bytes": [
+          31501299200
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 15,
+        "covariance_reused": false,
+        "forward_seconds": 3.3169232248328626,
+        "hidden_cache_seconds": 4.418054595589638e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4319624000582844,
+        "covariance_transfer_seconds": 0.14321991801261902,
+        "gpu_peak_allocated_bytes": [
+          31476937728
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 15,
+        "covariance_reused": false,
+        "forward_seconds": 0.8221418287139386,
+        "hidden_cache_seconds": 9.23103652894497e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.1076548159494996,
+        "covariance_transfer_seconds": 0.1477498491294682,
+        "gpu_peak_allocated_bytes": [
+          31507959808
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 16,
+        "covariance_reused": false,
+        "forward_seconds": 3.2832735013216734,
+        "hidden_cache_seconds": 3.708037547767162e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4290626558586955,
+        "covariance_transfer_seconds": 0.1534227840602398,
+        "gpu_peak_allocated_bytes": [
+          31473897472
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 16,
+        "covariance_reused": false,
+        "forward_seconds": 0.8021003783214837,
+        "hidden_cache_seconds": 8.988659828901291e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10626591999828816,
+        "covariance_transfer_seconds": 0.14597461000084877,
+        "gpu_peak_allocated_bytes": [
+          31506943488
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 17,
+        "covariance_reused": false,
+        "forward_seconds": 3.306098870933056,
+        "hidden_cache_seconds": 4.203105345368385e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4332666242159903,
+        "covariance_transfer_seconds": 0.14401077199727297,
+        "gpu_peak_allocated_bytes": [
+          31472447488
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 17,
+        "covariance_reused": false,
+        "forward_seconds": 0.8100641232449561,
+        "hidden_cache_seconds": 9.620562195777893e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10713772807642817,
+        "covariance_transfer_seconds": 0.17265969002619386,
+        "gpu_peak_allocated_bytes": [
+          31506737664
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 18,
+        "covariance_reused": false,
+        "forward_seconds": 3.262152893235907,
+        "hidden_cache_seconds": 3.8969097658991814e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4281528321597725,
+        "covariance_transfer_seconds": 0.14796621003188193,
+        "gpu_peak_allocated_bytes": [
+          31472350720
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 18,
+        "covariance_reused": false,
+        "forward_seconds": 0.81258455500938,
+        "hidden_cache_seconds": 9.150942787528038e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10635462401807308,
+        "covariance_transfer_seconds": 0.14873246289789677,
+        "gpu_peak_allocated_bytes": [
+          31507371008
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 19,
+        "covariance_reused": false,
+        "forward_seconds": 3.2133111408911645,
+        "hidden_cache_seconds": 4.90767415612936e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.42360585602000356,
+        "covariance_transfer_seconds": 0.1487176229711622,
+        "gpu_peak_allocated_bytes": [
+          31475421184
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 19,
+        "covariance_reused": false,
+        "forward_seconds": 0.8227039475459605,
+        "hidden_cache_seconds": 9.26060602068901e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.1068709119670093,
+        "covariance_transfer_seconds": 0.11039629904553294,
+        "gpu_peak_allocated_bytes": [
+          31506658816
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 20,
+        "covariance_reused": false,
+        "forward_seconds": 3.278516247170046,
+        "hidden_cache_seconds": 4.7130975872278214e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4325423679538071,
+        "covariance_transfer_seconds": 0.1492522950284183,
+        "gpu_peak_allocated_bytes": [
+          31478053888
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 20,
+        "covariance_reused": false,
+        "forward_seconds": 0.8293071098159999,
+        "hidden_cache_seconds": 9.828712791204453e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10844761596992612,
+        "covariance_transfer_seconds": 0.1474081170745194,
+        "gpu_peak_allocated_bytes": [
+          31508679680
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 21,
+        "covariance_reused": false,
+        "forward_seconds": 3.278828944545239,
+        "hidden_cache_seconds": 3.789621405303478e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.42987590382993224,
+        "covariance_transfer_seconds": 0.15120144304819405,
+        "gpu_peak_allocated_bytes": [
+          31467245568
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 21,
+        "covariance_reused": false,
+        "forward_seconds": 0.8187247333116829,
+        "hidden_cache_seconds": 9.880401194095612e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10774255997315049,
+        "covariance_transfer_seconds": 0.13104748213663697,
+        "gpu_peak_allocated_bytes": [
+          31499506176
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 22,
+        "covariance_reused": false,
+        "forward_seconds": 3.292251585284248,
+        "hidden_cache_seconds": 3.8850121200084686e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.43370838403888046,
+        "covariance_transfer_seconds": 0.14221047284081578,
+        "gpu_peak_allocated_bytes": [
+          31469941760
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 22,
+        "covariance_reused": false,
+        "forward_seconds": 0.8101425860077143,
+        "hidden_cache_seconds": 9.660609066486359e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10699583996087313,
+        "covariance_transfer_seconds": 0.17549356282688677,
+        "gpu_peak_allocated_bytes": [
+          31496052736
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 23,
+        "covariance_reused": false,
+        "forward_seconds": 3.218619177583605,
+        "hidden_cache_seconds": 3.8839876651763916e-05,
+        "hidden_cache_bytes": 301039616,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.4288110719919205,
+        "covariance_transfer_seconds": 0.14194697211496532,
+        "gpu_peak_allocated_bytes": [
+          31465696256
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 23,
+        "covariance_reused": false,
+        "forward_seconds": 0.8066145689226687,
+        "hidden_cache_seconds": 9.510200470685959e-06,
+        "hidden_cache_bytes": 84574208,
+        "cpu_peak_rss_bytes": 5637431296,
+        "covariance_addmm_seconds": 0.10722995192743838,
+        "covariance_transfer_seconds": 0.17017255001701415,
+        "gpu_peak_allocated_bytes": [
+          31494753280
+        ]
+      }
+    ],
+    "cpu_peak_rss_bytes": 5637431296,
+    "cache_bytes": 71158214695
+  },
+  "compression_stage_seconds": {
+    "checkpoint_io_seconds": 10.20958583126776
+  },
+  "compression_inclusive_stage_seconds": {
+    "checkpoint_io_seconds": 10.20958583126776
+  },
+  "compression_wall_seconds": 5081.88491274626,
+  "compression_peak_gpu_bytes": 30735605248,
+  "compression_peak_cpu_rss_bytes": 6358671360,
+  "selected_covariance_cache_bytes": 71158212024
+}

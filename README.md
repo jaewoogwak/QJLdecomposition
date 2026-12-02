@@ -641,14 +641,14 @@ bash scripts/QJL/run_activation_bundle_sweep.sh
   --backend triton --task arc_easy,arc_challenge,hellaswag,winogrande \
   --eval-batch-size 16 --eval-limit 0
 
-# Synthetic-only timing comparison. PROFILE=1 on the main CLI adds CUDA syncs.
+# Synthetic-only timing comparison.
 .venv/bin/python scripts/QJL/benchmark_activation_bundle.py \
   --device cuda --output-dir results/activation_bundle/benchmark
 ```
 
-`PROFILE=1` records stage times with synchronization, peak CPU RSS, peak GPU
-allocation, checkpoint I/O and cache bytes in `stage_profile.json`. Normal
-runs avoid profiling synchronization. Inference still uses packed QJL Triton,
+`PROFILE=1` records CUDA-event stage times with one final layer synchronization,
+peak CPU RSS, peak GPU allocation, checkpoint I/O and cache bytes in
+`stage_profile.json`. Normal runs avoid profiling events. Inference still uses packed QJL Triton,
 fused Gate/Up and BF16 low-rank factors; the evaluation wrapper does not force
 full logits to FP32.
 
@@ -697,6 +697,17 @@ weight and activation errors, checkpoint bytes and BPW. `per_expert.csv` holds
 the layer/projection/expert measurements; A0/B0 compact checkpoints and eval
 metrics are saved under the same output directory. Source checkpoints, model
 weights and the shared covariance cache are excluded from ablation BPW.
+
+### Case E GPA-256 compression optimization
+
+Use `--diagnostics minimal` for the Case E compression run with similarity
+grouping, D=2n, exact rank-256 SVD and block-wise GPA. It skips ordinary SVD
+diagnostics while retaining cosine, bit agreement, residual norm,
+activation-aware energy, and held-out error. `--cases E` writes only Case E
+base/factor shards. `--diagnostics full` remains the default and is compatible
+with existing full-diagnostics manifests. See
+[the alignment experiment guide](scripts/QJL/ALIGNMENT_EXPERIMENT.md) for the
+full compression/evaluation commands, benchmark comparison, and validation.
 
 ## Tests and attribution
 

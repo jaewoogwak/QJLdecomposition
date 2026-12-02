@@ -1,0 +1,26 @@
+{
+  "baseline_seconds": 289.8229093141854,
+  "optimized_seconds": 277.5851812050678,
+  "speedup": 1.0440863883871268,
+  "baseline_peak_bytes": 30760773632,
+  "optimized_peak_bytes": 30735605248,
+  "metrics_max_abs_difference": {
+    "matrix_cosine_after": 0.0,
+    "row_cosine_after": 0.0,
+    "pairwise_bit_agreement_after": 0.0,
+    "pre_bundle_bit_agreement": 0.0,
+    "bit_preservation": 0.0,
+    "accepted_flips": 0,
+    "candidate_flips": 1,
+    "activation_loss": 0.0,
+    "heldout_activation_loss": 0.0,
+    "weight_relative_error": 0.0,
+    "svd_energy": 0.0
+  },
+  "rollback_mismatch_count": 0,
+  "shared_sketch_byte_mismatches": 0,
+  "max_relative_effective_weight_difference": 0.0,
+  "max_absolute_effective_weight_difference": 0.0,
+  "max_absolute_scale_difference": 0.0,
+  "max_absolute_factor_difference": 0.0
+}

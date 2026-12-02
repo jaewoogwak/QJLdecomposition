@@ -99,6 +99,7 @@ def arguments(argv=None):
     p.add_argument("--refine-row-chunk", type=int, default=256,
                    help="0 processes all rows together")
     p.add_argument("--profile", action="store_true")
+    p.add_argument("--diagnostics", choices=("full", "minimal"), default="full")
     p.add_argument("--backend", choices=("triton", "reference"), default="triton")
     p.add_argument("--task", default=DEFAULT_TASKS)
     p.add_argument("--eval-limit", type=int, default=0)
@@ -401,6 +402,7 @@ def _config(args, layers):
             "refine_row_chunk": args.refine_row_chunk,
             "conflict_only": not args.refine_all_bits,
             "row_chunk": args.row_chunk, "cases": [c for c in args.cases if c != "original"],
+            **({"diagnostics": "minimal"} if args.diagnostics == "minimal" else {}),
             **({"alignment": True, "alignment_block_size": args.alignment_block_size,
                 "alignment_dtype": "bfloat16", "alignment_max_iterations": 20,
                 "alignment_relative_tolerance": 1e-5,
@@ -796,7 +798,7 @@ def _butterfly_flags_match(config, args):
 
 
 def _layer_paths(root, layer, config):
-    names = ([] if config.get("alignment") == "butterfly" else
+    names = ([] if config.get("alignment") == "butterfly" or config["cases"] == ["E"] else
              [f"base_{case}_layer_{layer}.pt" for case in ("A", "B")])
     if "E" in config["cases"]:
         names.extend(f"base_E_r{rank}_layer_{layer}.pt" for rank in config["ranks"])
@@ -804,7 +806,8 @@ def _layer_paths(root, layer, config):
               for case in ("C", "D", "E") if case in config["cases"]
               for rank in config["ranks"]]
     names.append(f"per_expert_layer_{layer}.csv")
-    names.append(f"spectrum_layer_{layer}.npz")
+    if config.get("diagnostics", "full") == "full":
+        names.append(f"spectrum_layer_{layer}.npz")
     names.append(f"compression_layer_{layer}.json")
     if config.get("alignment") == "butterfly":
         names.append(f"alignment_history_layer_{layer}.json")
@@ -888,7 +891,8 @@ def compress(args, model, layers):
         fields = list(dict.fromkeys(key for row in records for key in row))
         save_csv(root / f"per_expert_layer_{layer}.csv",
                  [{key: row.get(key) for key in fields} for row in records])
-        np.savez_compressed(root / f"spectrum_layer_{layer}.npz", **spectra)
+        if config.get("diagnostics", "full") == "full":
+            np.savez_compressed(root / f"spectrum_layer_{layer}.npz", **spectra)
         if alignment_history is not None:
             atomic_json(root / f"alignment_history_layer_{layer}.json", alignment_history)
         checkpoint_seconds = time.perf_counter() - checkpoint_started
@@ -1228,8 +1232,22 @@ def report(args):
         calibration_profile_path = args.cache_dir / "calibration_profile.json"
         calibration_profile = (json.loads(calibration_profile_path.read_text())
                                if calibration_profile_path.exists() else None)
+        exclusive_stages = dict(stage_totals)
+        # These are inclusive timers or aliases. Keep them separately so the
+        # stage breakdown can be summed without counting child work twice.
+        for parent, children in {
+            "alignment_seconds": ("alignment_diagnostics_seconds", "gpa_fitting_seconds"),
+            "covariance_eigendecomposition_and_projection_seconds": (
+                "covariance_transformation_seconds", "covariance_eigendecomposition_seconds"),
+            "residual_reoptimization_seconds": ("svd_E_seconds",),
+        }.items():
+            if parent in exclusive_stages:
+                exclusive_stages[parent] = max(0., exclusive_stages[parent] -
+                                               sum(stage_totals.get(child, 0.) for child in children))
+        exclusive_stages.pop("activation_aware_residual_svd_seconds", None)
         atomic_json(out / "stage_profile.json", {"calibration": calibration_profile,
-                    "compression_stage_seconds": stage_totals,
+                    "compression_stage_seconds": exclusive_stages,
+                    "compression_inclusive_stage_seconds": stage_totals,
                     "compression_wall_seconds": total_seconds,
                     "compression_peak_gpu_bytes": max(peaks, default=0),
                     "compression_peak_cpu_rss_bytes": max(cpu_peaks, default=0),
@@ -1242,10 +1260,10 @@ def report(args):
         if calibration_profile:
             lines += [f"Calibration backend: {calibration_profile['backend']}.",
                       f"Calibration cache bytes: {calibration_profile.get('cache_bytes', 0)}.", ""]
-        if stage_totals:
+        if exclusive_stages:
             lines += ["| Compression stage | Seconds |", "|---|---:|"]
             lines += [f"| {name} | {seconds:.3f} |"
-                      for name, seconds in sorted(stage_totals.items())]
+                      for name, seconds in sorted(exclusive_stages.items())]
             lines += [""]
     if summary_rows:
         lines += ["| Case | Mean accuracy | Mean acc_norm | Checkpoint bytes | BPW |",
@@ -1256,11 +1274,19 @@ def report(args):
                          f"{row['effective_bpw']:.3f} |")
     else:
         lines += ["Evaluation has not been run."]
-    lines += ["", "A and B contain packed group sketches and expert scales only. "
-              "C and D use B's base; E uses a refined code. Calibration cache bytes "
-              "are excluded from inference checkpoint bytes. Original checkpoint "
-              "bytes count the whole BF16 model, while compressed checkpoint bytes "
-              "count routed weights of selected layers.", ""]
+    if config and config.get("cases") == ["E"]:
+        lines += ["", "Case E stores refined shared packed sketches, expert scales, "
+                  "alignment rotations, and low-rank factors. Intermediate B/D "
+                  "checkpoints are not saved. Calibration cache bytes are excluded "
+                  "from inference checkpoint bytes. Original checkpoint bytes count "
+                  "the whole BF16 model, while compressed checkpoint bytes count "
+                  "routed weights of selected layers.", ""]
+    else:
+        lines += ["", "A and B contain packed group sketches and expert scales only. "
+                  "C and D use B's base; E uses a refined code. Calibration cache bytes "
+                  "are excluded from inference checkpoint bytes. Original checkpoint "
+                  "bytes count the whole BF16 model, while compressed checkpoint bytes "
+                  "count routed weights of selected layers.", ""]
     (out / "REPORT.md").write_text("\n".join(lines))
 
 
@@ -1308,6 +1334,7 @@ def main(argv=None):
                   "--task", args.task, "--eval-limit", str(args.eval_limit),
                   "--eval-batch-size", str(args.eval_batch_size), "--backend", args.backend,
                   "--cases", ",".join(args.cases),
+                  "--diagnostics", args.diagnostics,
                   "--calibration-backend", args.calibration_backend,
                   "--hidden-cache", args.hidden_cache]
         if args.alignment is True:

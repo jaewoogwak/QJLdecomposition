@@ -138,4 +138,156 @@ For depth 1, the historical and batched Adam best cosine values were 0.11582839 
 
 Run .venv/bin/python -m pytest -q tests/test_activation_butterfly.py tests/test_activation_alignment.py tests/test_activation_bundle.py. Tests cover 2048/1408 dimensions, identity, depth 1/2, orthogonality and round-trip, joint cosine improvement, covariance/output equivalence, checkpoint reload, eval-only smoke, Reference/Triton parity, and existing GPA/no-alignment behavior. Full benchmark is not part of the tests.
 
-Validation on the server GPU: 48 focused tests passed, including scheduler, patience, best-angle restoration, batched objective parity, coordinate monotonicity, truncated Down, checkpoint reload, and comparison resume. The full tests directory completed with 202 passed, 20 subtests passed, and one pre-existing tensor-to-scalar warning. No full Case E sweep, layer-12 comparison, or benchmark accuracy was produced during implementation.
+At the earlier Butterfly implementation stage, server validation passed 48 focused tests and the full tests directory completed with 202 passed and 20 subtests passed. The later Case E GPA optimization and full-model result are reported below.
+
+## Case E compression runtime optimization
+
+`--diagnostics full` preserves the original detailed spectrum and alignment
+records. `--diagnostics minimal` keeps before/after cosine similarity, bit
+agreement, residual norm, activation-aware SVD energy at reported ranks,
+calibration loss, held-out loss and final weight error. It skips ordinary
+residual SVD, FP32-vs-stored rotation diagnostics and the spectrum NPZ. The
+compression algorithm, exact residual SVD, 20-iteration GPA cap, refinement
+acceptance and rollback, and saved Case E tensors are unchanged. For `--cases
+E`, the runner also omits Case A voting/scaling and A/B/D checkpoint shards;
+the activation-aware B base and D factors are still computed internally for
+Case E. All-case ablation keeps its existing A-E files and records.
+
+The refinement path fuses the exact single-bit candidate test and
+conflict-only mask in Triton over a row batch. Batched matrix multiplication
+computes the exact within-block cross terms and updates the residual geometry;
+the same block-wise acceptance and group rollback conditions apply. Blocks
+other than 32 use the existing reference implementation. FP32 GPA uses the
+exact CUDA Jacobi SVD driver (`gesvdj`), batched matrix multiplication, and
+the equivalent norm-preserving form of its convergence loss. The maximum 20
+iterations and tolerance are unchanged. GPU stage timing uses CUDA events and
+one final synchronization per layer. `stage_profile.json` separates exclusive
+stage time from inclusive parent timers, and checkpoint I/O is measured
+separately.
+
+The default `full` mode omits a diagnostics key from the manifest, so existing
+full-diagnostics checkpoints remain compatible. `minimal` writes a distinct
+manifest setting and must use its own checkpoint directory. E-only resume
+checks only the E base/factor shards, per-expert CSV, compression profile, and
+the spectrum NPZ in `full` mode. Old extra A/B/D shards may remain in an
+existing directory; new E-only runs do not create them.
+
+### Full-model compression and ARC evaluation
+
+The shared cache must already contain compatible calibration and held-out
+covariance shards. Use a fresh output directory for this run. The evaluation
+batch size remains 16.
+
+```bash
+cd /home/jaewoo/QJLdecomposition
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --mode compress \
+  --model-path /home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat \
+  --cache-dir results/activation_bundle/shared_cache_v2 \
+  --output-dir results/activation_bundle/casee_gpa256_optimized \
+  --layers all --cases E --group-size 3 --pairing similarity \
+  --qjl-d-factor 2 --rank 256 --svd-method exact \
+  --alignment True --alignment-block-size 256 \
+  --refine-sweeps 1 --refine-block 32 --refine-row-chunk 256 \
+  --diagnostics minimal --profile --resume
+
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --mode eval --case E --rank 256 \
+  --model-path /home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat \
+  --checkpoint-dir results/activation_bundle/casee_gpa256_optimized/checkpoint \
+  --output-dir results/activation_bundle/casee_gpa256_optimized \
+  --alignment True --alignment-block-size 256 \
+  --backend triton --task arc_easy,arc_challenge \
+  --eval-batch-size 16 --eval-limit 0 --resume
+
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --mode report \
+  --output-dir results/activation_bundle/casee_gpa256_optimized \
+  --checkpoint-dir results/activation_bundle/casee_gpa256_optimized/checkpoint \
+  --cache-dir results/activation_bundle/shared_cache_v2
+```
+
+### Layer 12 benchmark
+
+The reproducible benchmark script loads the same model and covariance cache,
+compresses Gate/Up/Down with K=3, D=2n, exact rank-256 residual SVD and GPA
+block size 256, then saves Case E tensors and selected metrics. Run its
+`--diagnostics full` and `minimal` settings in separate directories. Use
+`scripts/QJL/compare_casee_benchmarks.py` to compare effective weights and
+metrics. The benchmark script itself performs no full-model compression or
+ARC evaluation; a subsequent full run is reported below.
+
+NVIDIA RTX PRO 5000 Blackwell, Qwen1.5-MoE-A2.7B-Chat, layer 12 only:
+
+| Measurement | Original full diagnostics | Optimized minimal, first run | Optimized minimal, cached kernels |
+|---|---:|---:|---:|
+| Compression time, s | 289.82 | 277.59 | 211.18 |
+| Speedup over original | 1.00× | 1.04× | 1.37× |
+| Bit refinement time, s | 54.39 | 77.31 | 13.86 |
+| GPA alignment time, s | 148.59 | 149.27 | 147.49 |
+| Peak GPU allocation, GB | 30.761 | 30.736 | 30.736 |
+| Mean row cosine after alignment | 0.308578 | 0.308578 | 0.308578 |
+| Mean pairwise bit agreement after alignment | 0.599901 | 0.599901 | 0.599901 |
+| Mean accepted flips per group | 465382.6 | 465382.6 | 465382.6 |
+| Mean calibration activation loss | 0.1301715 | 0.1301715 | 0.1301715 |
+| Mean held-out activation loss | 0.1972188 | 0.1972188 | 0.1972188 |
+| Maximum effective-weight relative difference vs original | — | 0 | 0 |
+
+The first optimized run included compilation of the Down refinement kernel;
+the Gate/Up kernel had already been compiled by the synthetic shape benchmark.
+Thus the “first run” column is **partly warm**, and its time is not a clean
+end-to-end cold-start estimate. Cached-kernel timing is a separate process
+using the same Triton cache. The original benchmark and optimized benchmarks
+each loaded the model and calibration cache before starting their compression
+timers; checkpoint writes were excluded from those timer values. The full
+runner separately records checkpoint I/O. All three runs used profiling.
+
+Across 180 expert-projection records, max absolute differences in cosine,
+bit agreement, accepted flips, calibration/held-out activation loss, and
+weight relative error were zero. The candidate-flip count differed by at
+most one on a near-zero FP32 decision; no accepted flip, stored tensor, or
+effective weight changed. Reloaded experts 0, 20 and 40 gave identical
+Reference and Triton BF16 outputs on random inputs. A subsequent full-model
+ARC evaluation is reported below.
+
+Reproduce the benchmark and comparison with:
+
+```bash
+.venv/bin/python scripts/QJL/benchmark_casee_compression.py \
+  --layer 12 --diagnostics minimal --profile \
+  --output-dir results/activation_bundle/casee_opt_benchmark/reproduce
+.venv/bin/python scripts/QJL/compare_casee_benchmarks.py \
+  results/activation_bundle/casee_opt_benchmark/baseline_layer12 \
+  results/activation_bundle/casee_opt_benchmark/reproduce \
+  --output results/activation_bundle/casee_opt_benchmark/reproduce_comparison.json
+.venv/bin/python scripts/QJL/check_casee_checkpoint.py \
+  results/activation_bundle/casee_opt_benchmark/reproduce
+```
+
+The comparison command needs the separately captured baseline directory; the
+benchmark script itself always uses the currently checked-out implementation.
+
+### Completed 24-layer Case E run
+
+The server run at `results/activation_bundle/casee_gpa256_optimized` completed
+all 24 layers and 4,320 routed expert projections with `--diagnostics minimal`.
+It used similarity groups of three, D=2n, exact rank-256 residual SVD,
+block-wise GPA size 256, and Triton evaluation with batch size **32** and
+`--eval-limit 0`. Its measured results are:
+
+| Task | Accuracy | acc_norm |
+|---|---:|---:|
+| ARC-Easy | 0.660354 | 0.633418 |
+| ARC-Challenge | 0.354949 | 0.384812 |
+| Mean | 0.507651 | 0.509115 |
+
+Compression across the 24 layers took 5,081.9 seconds. The routed-weight
+checkpoint measured 11,483,611,600 bytes (7.375 effective BPW), a 53.9%
+reduction against BF16 routed weights. The estimated complete model
+checkpoint is 15,201,590,784 bytes, a 46.9% reduction against the original
+complete model checkpoint. The run's `per_expert.csv`, aggregate analysis
+JSON, per-layer profiles, summary and evaluation metrics are committed under
+that results directory. The 11.5 GB packed checkpoint tensor shards and
+calibration covariance cache remain on the server and are excluded from Git.
+After this optimization, the complete `tests` suite passed: 210 tests and
+20 subtests, with one tensor-to-scalar warning.

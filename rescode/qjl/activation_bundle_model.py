@@ -26,6 +26,7 @@ from .codebook_model import bank_for
 from .core import PackedResidual, pack_signs, unpack_signs
 from .exponent_model import PROJECTIONS, _install
 from .residual_bundle_model import hamming_agreement, make_pairs
+from .activation_refine_kernel import available as fused_refinement_available, fused_block
 
 FORMAT = "activation-aware-qjl-group-v1"
 KEYS = ("gate", "up", "down")
@@ -163,6 +164,16 @@ def activation_loss(weight, approximation, covariance):
                  (weight.float() @ covariance.float() * weight.float()).sum().clamp_min(1e-30))
 
 
+def activation_denominator(weight, covariance):
+    weight = weight.float()
+    return (weight @ covariance.float() * weight).sum().clamp_min(1e-30)
+
+
+def cached_activation_loss(weight, approximation, covariance, denominator):
+    error = weight.float() - approximation.float()
+    return float((error @ covariance.float() * error).sum().clamp_min(0) / denominator)
+
+
 def refinement_geometry(weights, covariances, g, *, individual_signs=None,
                         projected_covariances=None, projected_energies=None):
     g32 = g.float()
@@ -180,7 +191,8 @@ def refinement_geometry(weights, covariances, g, *, individual_signs=None,
 
 
 def refine_group(signs, weights, covariances, scales, factors, g, *, sweeps=1,
-                 block_size=32, row_chunk=64, conflict_only=True, geometry=None):
+                 block_size=32, row_chunk=64, conflict_only=True, geometry=None,
+                 fused=True):
     """Vectorized block descent with exact group-loss acceptance per row.
 
     Candidate flips use the exact single-bit delta. Simultaneous candidates in
@@ -207,6 +219,12 @@ def refine_group(signs, weights, covariances, scales, factors, g, *, sweeps=1,
     before = objective(h)
     candidates = torch.zeros((), dtype=torch.int64, device=signs.device)
     accepted = torch.zeros((), dtype=torch.int64, device=signs.device)
+    use_fused = fused and block_size == 32 and fused_refinement_available(signs)
+    if use_fused:
+        stacked_gram = torch.stack(kg).contiguous()
+        stacked_diag = torch.stack(diagonal).contiguous()
+        stacked_den = torch.stack(denominator).contiguous()
+        stacked_individual = individual.contiguous()
     for _ in range(sweeps):
         for start in range(0, rows, row_chunk):
             end = min(start + row_chunk, rows)
@@ -214,8 +232,23 @@ def refine_group(signs, weights, covariances, scales, factors, g, *, sweeps=1,
             current_b = a * old_sign @ g32.T
             ecg = [(t[start:end] - s[start:end, None] * current_b) @ x
                    for t, s, x in zip(target, scales, cg)]
+            if use_fused:
+                stacked_ecg = torch.stack(ecg).contiguous()
+                stacked_scales = torch.stack([s[start:end] for s in scales]).contiguous()
+                stacked_individual_chunk = stacked_individual[:, start:end].contiguous()
             for lo in range(0, d, block_size):
                 hi = min(lo + block_size, d)
+                if use_fused:
+                    proposal, candidate_count, accepted_count = fused_block(
+                        old_sign, stacked_ecg, stacked_scales, stacked_diag,
+                        stacked_den, stacked_gram, stacked_individual_chunk,
+                        lo, a, conflict_only)
+                    candidates += candidate_count
+                    accepted += accepted_count
+                    h[start:end, lo:hi] = old_sign[:, lo:hi] > 0
+                    amplitude = a * stacked_scales[:, :, None] * proposal[None, :, :]
+                    stacked_ecg -= torch.bmm(amplitude, stacked_gram[:, lo:hi, :])
+                    continue
                 sign_block = old_sign[:, lo:hi]
                 dh = -2 * sign_block
                 delta = torch.zeros_like(dh)
@@ -273,14 +306,16 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     if any(rank < 0 for rank in ranks):
         raise ValueError("rank must be nonnegative")
     max_rank = max(ranks)
+    only_e = config["cases"] == ["E"]
+    full_diagnostics = config.get("diagnostics", "full") == "full"
     alignment = config.get("alignment", False)
     is_butterfly = alignment == "butterfly"
     if alignment and config["cases"] != ["E"]:
         raise ValueError("alignment compression supports case E only")
     base = {case: {"format": FORMAT, "layer": layer, "case": case, "projections": {}}
-            for case in ("A", "B")}
+            for case in (() if only_e else ("A", "B"))}
     factor = {case: {"format": FORMAT, "layer": layer, "case": case, "rank": max_rank,
-                     "projections": {}} for case in ("C", "D")}
+                     "projections": {}} for case in (() if only_e else ("C", "D"))}
     factor["E"] = {rank: {"format": FORMAT, "layer": layer, "case": "E", "rank": rank,
                           "projections": {}} for rank in ranks}
     refined = {rank: {"format": FORMAT, "layer": layer, "case": "E", "rank": rank,
@@ -288,18 +323,25 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     records, spectra = [], {}
     shared_input_cache = {}
     shared_g32 = None
+    pending_events = []
+    cuda_timing = next(block.parameters()).is_cuda
 
     def stage_start():
         if profile is None:
             return None
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        if cuda_timing:
+            event = torch.cuda.Event(enable_timing=True)
+            event.record()
+            return event
         return time.perf_counter()
 
     def stage_end(name, started):
         if started is not None:
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
+            if isinstance(started, torch.cuda.Event):
+                ended = torch.cuda.Event(enable_timing=True)
+                ended.record()
+                pending_events.append((name, started, ended))
+                return 0.
             elapsed = time.perf_counter() - started
             profile[name] = profile.get(name, 0.) + elapsed
             return elapsed
@@ -328,7 +370,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                              config["pairing_seed"] + layer * 1009 + KEYS.index(key) * 9176)
         stage_end("encoding_and_grouping_seconds", encoding_started)
         parts = {}
-        for case in ("A", "B"):
+        for case in base:
             parts[case] = {"shape": (rows, cols), "d": bank.d, "groups": groups,
                            "sketches": {}, "group_id": {}, "scales": {}}
         parts_e = {rank: {"shape": (rows, cols), "d": bank.d, "groups": groups,
@@ -336,7 +378,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         if alignment:
             for part in parts_e.values():
                 part["rotations"] = {}
-        for case in ("C", "D"):
+        for case in factor:
+            if case == "E":
+                continue
             factor[case]["projections"][key] = {}
         for rank in ranks:
             factor["E"][rank]["projections"][key] = {}
@@ -378,7 +422,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     if alignment_history is not None:
                         alignment_history[f"{layer}/{key}/{group_id}"] = history
                 else:
+                    gpa_started = stage_start()
                     rotation_fp32, fit_metrics = block_gpa(w, config["alignment_block_size"])
+                    stage_end("gpa_fitting_seconds", gpa_started)
                 align_metrics.update(fit_metrics)
                 diagnostics_started = stage_start()
                 original_w = w
@@ -396,14 +442,16 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 rotation = (rotation_fp32 if is_butterfly else
                             [qi.to(torch.bfloat16) if qi is not None else None
                              for qi in rotation_fp32])
-                fp32_w = [rotate_rows(wi, qi) for wi, qi in zip(w, rotation_fp32)]
+                fp32_w = ([rotate_rows(wi, qi) for wi, qi in zip(w, rotation_fp32)]
+                          if full_diagnostics else None)
                 w = [rotate_rows(wi, qi) for wi, qi in zip(w, rotation)]
                 members_sign = [torch.cat([(wi[start:start + config["row_chunk"]].to(g.dtype) @ g >= 0)
                                            for start in range(0, rows, config["row_chunk"])])
                                 for wi in w]
                 align_metrics.update(similarity_metrics(w, members_sign, "after"))
-                signs_fp32 = [(wi.to(g.dtype) @ g >= 0) for wi in fp32_w]
-                align_metrics.update(similarity_metrics(fp32_w, signs_fp32, "after_fp32"))
+                if full_diagnostics:
+                    signs_fp32 = [(wi.to(g.dtype) @ g >= 0) for wi in fp32_w]
+                    align_metrics.update(similarity_metrics(fp32_w, signs_fp32, "after_fp32"))
                 for local, (expert_id, wi, original, qi, qi_fp32) in enumerate(
                         zip(members, w, original_w, rotation, rotation_fp32)):
                     if qi is not None:
@@ -417,6 +465,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             (cols + config["alignment_block_size"] - 1) //
                             config["alignment_block_size"], -1, -1)
                         qi = qi_fp32.to(torch.bfloat16)
+                    if not full_diagnostics:
+                        continue
                     if is_butterfly:
                         metrics = butterfly_diagnostics(original, qi["angles"],
                                                         original_c[local],
@@ -437,10 +487,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             "alignment_norm_relative_error": abs(metrics[
                                 "alignment_bf16_energy_ratio"] ** .5 - 1.)})
                     individual_alignment[local] = metrics
-                del fp32_w, signs_fp32
+                del fp32_w
                 stage_end("alignment_diagnostics_seconds", diagnostics_started)
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
                 align_metrics["alignment_wall_seconds"] = time.perf_counter() - align_wall
                 stage_end("alignment_seconds", alignment_started)
             covariance_started = stage_start()
@@ -477,22 +525,33 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         entry.get("count", 0) else None) for entry in held_entries])
             held_c = [rotate_covariance(ci, qi) if ci is not None else None
                       for ci, qi in zip(held_c, rotation)]
+            denominators = [activation_denominator(wi, ci) for wi, ci in zip(w, c)]
+            held_denominators = [activation_denominator(wi, ci) if ci is not None else None
+                                 for wi, ci in zip(w, held_c)]
             s = [x.norm(dim=1) for x in w]
             base_started = stage_start()
-            majority = vote(members_sign, _seeds(config, layer, key, group_id))
+            majority = (vote(members_sign, _seeds(config, layer, key, group_id))
+                        if not only_e else None)
             aware = vote(members_sign, _seeds(config, layer, key, group_id),
                          [si[:, None].square() * pi[None, :] for si, pi in zip(s, p)])
-            code = {"A": majority, "B": aware}
+            code = ({"A": majority, "B": aware} if not only_e else {"B": aware})
             scales = {}
-            for case in ("A", "B"):
-                unscaled = unscaled_base(code[case], g)
+            unscaled_by_case = {case: unscaled_base(bits, g) for case, bits in code.items()}
+            for case in code:
+                unscaled = unscaled_by_case[case]
                 scales[case] = [optimized_scale(wi, unscaled, ci) for wi, ci in zip(w, c)]
-                parts[case]["sketches"][group_id] = pack_signs(code[case]).cpu()
-            residual = {case: [wi - si[:, None] * unscaled_base(code[case], g)
-                               for wi, si in zip(w, scales[case])]
-                        for case in ("A", "B")}
+                if case in parts:
+                    parts[case]["sketches"][group_id] = pack_signs(code[case]).cpu()
+            base_approx = {case: [si[:, None] * unscaled_by_case[case]
+                                  for si in scales[case]] for case in code}
+            residual = {case: [wi - bi for wi, bi in zip(w, base_approx[case])]
+                        for case in code}
+            base_losses = {case: [cached_activation_loss(wi, bi, ci, den)
+                                  for wi, bi, ci, den in zip(w, base_approx[case], c, denominators)]
+                           for case in code}
             stage_end("base_voting_and_scale_seconds", base_started)
             f = {case: [] for case in ("C", "D")}
+            d_singular = {}
             source_energies = {}
             pair_agreement = (sum(float((members_sign[i] == members_sign[j]).float().mean())
                                   for i in range(len(members)) for j in range(i + 1, len(members))) /
@@ -512,17 +571,18 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         niter=config.get("svd_niter", 2),
                         seed=_svd_seed(config, layer, key, expert_id, case, max_rank),
                         return_source_energy=True)
-                    svd_seconds = stage_end(f"svd_{case}_seconds", svd_started)
-                    if case == "D":
-                        if profile is not None:
-                            profile["activation_aware_residual_svd_seconds"] = (
-                                profile.get("activation_aware_residual_svd_seconds", 0.) + svd_seconds)
+                    stage_end(f"svd_{case}_seconds", svd_started)
                     f[case].append((u, v))
                     source_energies[(case, local)] = float(spectrum_energy)
-                    spectra[f"{key}_{expert_id}_{case}"] = singular.cpu().numpy()
+                    if full_diagnostics and not only_e:
+                        spectra[f"{key}_{expert_id}_{case}"] = singular.cpu().numpy()
+                    if case == "D":
+                        d_singular[local] = singular
                     ordinary_metrics = {}
-                    if alignment and case == "D":
+                    if full_diagnostics and alignment and case == "D" and not only_e:
+                        ordinary_started = stage_start()
                         ordinary = torch.linalg.svdvals(residual[base_case][local].float())
+                        stage_end("ordinary_svd_seconds", ordinary_started)
                         ordinary_energy = float(residual[base_case][local].square().sum())
                         spectra[f"{key}_{expert_id}_{case}_ordinary"] = ordinary.cpu().numpy()
                         ordinary_metrics = {**spectrum_retention(ordinary, ordinary_energy,
@@ -530,19 +590,23 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                             "ordinary_spectrum_source_energy": ordinary_energy}
                     aware_metrics = (spectrum_retention(singular, spectrum_energy,
                                                         "activation_svd") if alignment else {})
-                    factor[case]["projections"][key][expert_id] = {"u": u.cpu(), "v": v.cpu()}
+                    if not only_e:
+                        factor[case]["projections"][key][expert_id] = {"u": u.cpu(), "v": v.cpu()}
+                    if only_e:
+                        continue
                     # Randomized SVD returns only its captured singular values.
                     # Normalize retention by the full source energy, not by
                     # that truncated list.
                     for rank in ranks:
                         ui, vi = u[:, :rank], v[:rank]
                         energy = float(singular[:rank].square().sum() / spectrum_energy)
-                        approx = scales[base_case][local][:, None] * unscaled_base(code[base_case], g) + ui.float() @ vi.float()
+                        approx = base_approx[base_case][local] + ui.float() @ vi.float()
                         extra = {}
                         if alignment:
                             extra = {**ordinary_metrics, **aware_metrics,
-                                     **original_space_metrics(original_w[local], approx,
-                                         rotation[local], original_c[local], original_held_c[local])}
+                                     **(original_space_metrics(original_w[local], approx,
+                                         rotation[local], original_c[local], original_held_c[local])
+                                        if full_diagnostics else {})}
                         records.append({"layer": layer, "projection": key, "expert": expert_id,
                                         "group": group_id, "case": case, "rank": rank,
                                         "pre_bundle_bit_agreement": pair_agreement,
@@ -551,17 +615,16 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                                                             w[local].norm().clamp_min(1e-30)),
                                         "residual_weight_ratio": float(residual[base_case][local].norm() /
                                                                        w[local].norm().clamp_min(1e-30)),
-                                        "base_activation_loss": activation_loss(w[local],
-                                            scales[base_case][local][:, None] * unscaled_base(aware, g), c[local]),
-                                        "residual_activation_ratio": math.sqrt(activation_loss(w[local],
-                                            scales[base_case][local][:, None] * unscaled_base(aware, g), c[local])),
+                                        "base_activation_loss": base_losses[base_case][local],
+                                        "residual_activation_ratio": math.sqrt(base_losses[base_case][local]),
                                         "svd_energy": energy,
                                         "theoretical_tail_error": math.sqrt(max(0., 1. - energy)),
-                                        "spectrum_file": f"spectrum_layer_{layer}.npz:{key}_{expert_id}_{case}",
+                                        "spectrum_file": (f"spectrum_layer_{layer}.npz:{key}_{expert_id}_{case}"
+                                                          if full_diagnostics else None),
                                         "spectrum_source_energy": source_energies[(case, local)],
                                         "spectrum_is_estimate": config["svd_method"] == "randomized",
-                                        "activation_loss": activation_loss(w[local], approx, c[local]),
-                                        "heldout_activation_loss": (activation_loss(w[local], approx, held_c[local])
+                                        "activation_loss": cached_activation_loss(w[local], approx, c[local], denominators[local]),
+                                        "heldout_activation_loss": (cached_activation_loss(w[local], approx, held_c[local], held_denominators[local])
                                                                     if held_c[local] is not None else None),
                                         "weight_relative_error": float((w[local] - approx).norm() /
                                                                        w[local].norm().clamp_min(1e-30)),
@@ -597,14 +660,11 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             roots=roots[local], niter=config.get("svd_niter", 2),
                             seed=_svd_seed(config, layer, key, expert_id, "E", rank),
                             return_source_energy=True)
-                        svd_seconds = stage_end("svd_E_seconds", svd_started)
-                        if profile is not None:
-                            profile["activation_aware_residual_svd_seconds"] = (
-                                profile.get("activation_aware_residual_svd_seconds", 0.) + svd_seconds)
-                        before = activation_loss(w[local], scales["B"][local][:, None] *
-                            unscaled_base(aware, g) + d_factors[local][0].float() @ d_factors[local][1].float(), c[local])
-                        after = activation_loss(w[local], refined_scale[local][:, None] * unscaled +
-                                                u.float() @ v.float(), c[local])
+                        stage_end("svd_E_seconds", svd_started)
+                        before = cached_activation_loss(w[local], base_approx["B"][local] +
+                            d_factors[local][0].float() @ d_factors[local][1].float(), c[local], denominators[local])
+                        after = cached_activation_loss(w[local], refined_scale[local][:, None] * unscaled +
+                                                u.float() @ v.float(), c[local], denominators[local])
                         proposal.append((u, v, energy, before, after, singular,
                                          float(source_energy)))
                     stage_end("residual_reoptimization_seconds", reoptimization_started)
@@ -614,37 +674,39 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         u, v, energy, before, after, singular, source_energy = proposal[local]
                         if rollback:
                             u, v = d_factors[local]
-                            singular = torch.from_numpy(spectra[f"{key}_{expert_id}_D"])
+                            singular = d_singular[local]
                             source_energy = source_energies[("D", local)]
                             energy = float(singular[:rank].square().sum() /
                                            max(source_energy, 1e-30))
                         parts_e[rank]["scales"][expert_id] = (scales["B"][local] if rollback
                                                                else refined_scale[local]).cpu()
                         factor["E"][rank]["projections"][key][expert_id] = {"u": u.cpu(), "v": v.cpu()}
-                        spectra[f"{key}_{expert_id}_E_r{rank}"] = singular.cpu().numpy()
-                        approximation = (scales["B"][local][:, None] * unscaled_base(aware, g)
-                                         if rollback else refined_scale[local][:, None] * unscaled) + u.float() @ v.float()
-                        final_base = (scales["B"][local][:, None] * unscaled_base(aware, g)
-                                      if rollback else refined_scale[local][:, None] * unscaled)
-                        base_loss = activation_loss(w[local], final_base, c[local])
+                        if full_diagnostics:
+                            spectra[f"{key}_{expert_id}_E_r{rank}"] = singular.cpu().numpy()
+                        final_base = (base_approx["B"][local] if rollback else
+                                      refined_scale[local][:, None] * unscaled)
+                        approximation = final_base + u.float() @ v.float()
+                        base_loss = cached_activation_loss(w[local], final_base, c[local], denominators[local])
                         extra = {}
                         if alignment:
-                            ordinary_residual = w[local] - final_base
-                            ordinary = torch.linalg.svdvals(ordinary_residual.float())
-                            ordinary_energy = float(ordinary_residual.square().sum())
-                            spectra[f"{key}_{expert_id}_E_r{rank}_ordinary"] = ordinary.cpu().numpy()
-                            extra = {**spectrum_retention(ordinary, ordinary_energy,
-                                                           "ordinary_svd"),
-                                     **spectrum_retention(singular, source_energy,
+                            extra = {**spectrum_retention(singular, source_energy,
                                                           "activation_svd"),
-                                     "ordinary_spectrum_source_energy": ordinary_energy,
-                                     **original_space_metrics(original_w[local], approximation,
-                                         rotation[local], original_c[local], original_held_c[local]),
                                      "bit_preservation_before_refinement": float((
                                          members_sign[local] == aware).float().mean()),
                                      "bit_preservation_after_refinement": float((
                                          members_sign[local] == (aware if rollback else refined_code)
                                          ).float().mean())}
+                            if full_diagnostics:
+                                ordinary_started = stage_start()
+                                ordinary_residual = w[local] - final_base
+                                ordinary = torch.linalg.svdvals(ordinary_residual.float())
+                                stage_end("ordinary_svd_seconds", ordinary_started)
+                                ordinary_energy = float(ordinary_residual.square().sum())
+                                spectra[f"{key}_{expert_id}_E_r{rank}_ordinary"] = ordinary.cpu().numpy()
+                                extra.update(spectrum_retention(ordinary, ordinary_energy, "ordinary_svd"))
+                                extra["ordinary_spectrum_source_energy"] = ordinary_energy
+                                extra.update(original_space_metrics(original_w[local], approximation,
+                                    rotation[local], original_c[local], original_held_c[local]))
                         records.append({"layer": layer, "projection": key, "expert": expert_id,
                                         "group": group_id, "case": "E", "rank": rank,
                                         "pre_bundle_bit_agreement": pair_agreement,
@@ -659,11 +721,12 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "base_activation_loss": base_loss,
                                         "residual_activation_ratio": math.sqrt(base_loss),
                                         "theoretical_tail_error": math.sqrt(max(0., 1. - energy)),
-                                        "spectrum_file": f"spectrum_layer_{layer}.npz:{key}_{expert_id}_E_r{rank}",
+                                        "spectrum_file": (f"spectrum_layer_{layer}.npz:{key}_{expert_id}_E_r{rank}"
+                                                          if full_diagnostics else None),
                                         "spectrum_source_energy": source_energy,
                                         "spectrum_is_estimate": config["svd_method"] == "randomized",
                                         "activation_loss": before if rollback else after,
-                                        "heldout_activation_loss": (activation_loss(w[local], approximation, held_c[local])
+                                        "heldout_activation_loss": (cached_activation_loss(w[local], approximation, held_c[local], held_denominators[local])
                                                                     if held_c[local] is not None else None),
                                         "weight_relative_error": float((w[local] - approximation).norm() /
                                                                        w[local].norm().clamp_min(1e-30)),
@@ -673,24 +736,24 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "refinement_wall_seconds": refine_wall_seconds,
                                         **refinement, **extra})
             for local, expert_id in enumerate(members):
-                for case in ("A", "B"):
+                for case in parts:
                     parts[case]["scales"][expert_id] = scales[case][local].cpu()
-                    approx = scales[case][local][:, None] * unscaled_base(code[case], g)
+                    approx = base_approx[case][local]
                     records.append({"layer": layer, "projection": key, "expert": expert_id,
                                     "group": group_id, "case": case, "rank": 0,
                                     "pre_bundle_bit_agreement": pair_agreement,
                                     "bit_preservation": float((members_sign[local] == code[case]).float().mean()),
-                                    "activation_loss": activation_loss(w[local], approx, c[local]),
-                                    "heldout_activation_loss": (activation_loss(w[local], approx, held_c[local])
+                                    "activation_loss": base_losses[case][local],
+                                    "heldout_activation_loss": (cached_activation_loss(w[local], approx, held_c[local], held_denominators[local])
                                                                 if held_c[local] is not None else None),
                                     "weight_relative_error": float((w[local] - approx).norm() /
                                                                    w[local].norm().clamp_min(1e-30)),
                                     "base_weight_relative_error": float(residual[case][local].norm() /
                                                                         w[local].norm().clamp_min(1e-30)),
-                                    "base_activation_loss": activation_loss(w[local], approx, c[local]),
+                                    "base_activation_loss": base_losses[case][local],
                                     "residual_weight_ratio": float(residual[case][local].norm() /
                                                                    w[local].norm().clamp_min(1e-30)),
-                                    "residual_activation_ratio": math.sqrt(activation_loss(w[local], approx, c[local])),
+                                    "residual_activation_ratio": math.sqrt(base_losses[case][local]),
                                     "calibration_count": entries[local]["count"] if entries[local] else 0})
                 for case in parts:
                     parts[case]["group_id"][expert_id] = group_id
@@ -705,7 +768,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         row.update(individual_alignment[members.index(row["expert"])])
             if progress is not None:
                 progress(layer, key, group_id, len(groups))
-        for case in ("A", "B"):
+        for case in parts:
             base[case]["projections"][key] = parts[case]
         for rank in ranks:
             refined[rank]["projections"][key] = parts_e[rank]
@@ -714,6 +777,13 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         heldout_loss = row.get("heldout_activation_loss")
         row["heldout_relative_l2_error"] = (math.sqrt(max(0., heldout_loss))
                                              if heldout_loss is not None else None)
+    if pending_events:
+        torch.cuda.synchronize()
+        for name, started, ended in pending_events:
+            profile[name] = profile.get(name, 0.) + started.elapsed_time(ended) / 1000.
+    if profile is not None:
+        profile["activation_aware_residual_svd_seconds"] = (
+            profile.get("svd_D_seconds", 0.) + profile.get("svd_E_seconds", 0.))
     return base, factor, refined, records, spectra
 
 

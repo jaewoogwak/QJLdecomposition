@@ -81,12 +81,20 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
         converged = False
         relative_change = None
         for iteration in range(max_iterations):
-            u, _, vh = torch.linalg.svd(z.transpose(-1, -2) @ center,
-                                        full_matrices=False)
+            cross = z.transpose(-1, -2) @ center
+            # gesvdj is the exact Jacobi driver and is faster than gesvd for
+            # the 256-column GPA blocks on the target GPU. Keep the CPU path.
+            if cross.is_cuda:
+                u, _, vh = torch.linalg.svd(cross, full_matrices=False,
+                                            driver="gesvdj")
+            else:
+                u, _, vh = torch.linalg.svd(cross, full_matrices=False)
             q = u @ vh
             aligned = z @ q
             center = aligned.mean(0)
-            loss = float((aligned - center).square().sum() / block_total)
+            # Orthogonality preserves ||z||_F. This is exactly the same GPA
+            # objective without materializing the large centered tensor.
+            loss = float(1. - z.shape[0] * center.square().sum() / block_total)
             if previous is not None:
                 relative_change = abs(previous - loss) / max(abs(previous), 1e-12)
                 if relative_change <= tol:
