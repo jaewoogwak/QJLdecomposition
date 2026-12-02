@@ -709,6 +709,14 @@ with existing full-diagnostics manifests. See
 [the alignment experiment guide](scripts/QJL/ALIGNMENT_EXPERIMENT.md) for the
 full compression/evaluation commands, benchmark comparison, and validation.
 
+Case E now stores its row scale for the raw sign projection
+`H_g G^T`, without the QJL factor `sqrt(pi/2)/D`. The optimized scale absorbs
+that factor, so the reconstructed base and output remain numerically the same.
+Existing Case E checkpoints use the old scale convention and must be kept in
+their original directory; new Case E runs need a new checkpoint directory.
+The covariance calibration cache is unchanged and can be reused. A–D and all
+other QJL formats retain their previous correction constant.
+
 ## Tests and attribution
 
 ```bash

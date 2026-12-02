@@ -27,7 +27,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from diagnose_codebook_base import atomic_json, select
 from rescode.evaluation import evaluate_fewshot
 from rescode.merging.eval_summary import report_eval_summary
-from rescode.qjl.activation_bundle_model import (CASES, FORMAT, checkpoint_sizes,
+from rescode.qjl.activation_bundle_model import (CASES, FORMAT, CASE_E_SCALE_CONVENTION,
+                                                 checkpoint_sizes,
                                                  compress_layer, load_checkpoint)
 from rescode.qjl.activation_bundle_model import KEYS, make_groups
 from rescode.qjl.activation_alignment import rotate_rows, similarity_metrics
@@ -402,6 +403,8 @@ def _config(args, layers):
             "refine_row_chunk": args.refine_row_chunk,
             "conflict_only": not args.refine_all_bits,
             "row_chunk": args.row_chunk, "cases": [c for c in args.cases if c != "original"],
+            **({"case_e_scale_convention": CASE_E_SCALE_CONVENTION}
+               if "E" in args.cases else {}),
             **({"diagnostics": "minimal"} if args.diagnostics == "minimal" else {}),
             **({"alignment": True, "alignment_block_size": args.alignment_block_size,
                 "alignment_dtype": "bfloat16", "alignment_max_iterations": 20,
@@ -1395,6 +1398,10 @@ def main(argv=None):
             return
     if args.mode == "eval" and args.case != "original":
         config = json.loads((args.checkpoint_dir / "manifest.json").read_text())
+        if (args.case == "E" and config.get("case_e_scale_convention") !=
+                CASE_E_SCALE_CONVENTION):
+            raise ValueError("Case E checkpoint uses the old QJL scaling convention; "
+                             "recompress into a new checkpoint directory")
         if (config.get("alignment", False) != args.alignment or
                 (args.alignment is True and
                  config.get("alignment_block_size") != args.alignment_block_size) or

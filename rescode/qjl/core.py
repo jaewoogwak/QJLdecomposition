@@ -87,7 +87,7 @@ def pack_residual(weight: torch.Tensor, bank: ProjectionBank, row_chunk: int = 1
 
 
 def qjl_reference(z: torch.Tensor, packed: torch.Tensor, norms: torch.Tensor, d: int,
-                  row_chunk: int = 128) -> torch.Tensor:
+                  row_chunk: int = 128, *, qjl_correction: bool = True) -> torch.Tensor:
     """Reference dot from packed bytes, without materializing a weight matrix."""
     out = []
     z = z.float()
@@ -95,41 +95,50 @@ def qjl_reference(z: torch.Tensor, packed: torch.Tensor, norms: torch.Tensor, d:
         bits = unpack_signs(packed[start:start + row_chunk], d)
         signs = bits.float().mul_(2).sub_(1)
         out.append((z @ signs.T) * norms[start:start + row_chunk].float())
-    return torch.cat(out, dim=-1) * (math.sqrt(math.pi / 2) / d)
+    result = torch.cat(out, dim=-1)
+    return result * (math.sqrt(math.pi / 2) / d) if qjl_correction else result
 
 
-def qjl_triton(z: torch.Tensor, packed: torch.Tensor, norms: torch.Tensor, d: int) -> torch.Tensor:
+def qjl_triton(z: torch.Tensor, packed: torch.Tensor, norms: torch.Tensor, d: int,
+               *, qjl_correction: bool = True) -> torch.Tensor:
     if not z.is_cuda:
         raise RuntimeError("Triton backend requires CUDA")
     from .triton_kernel import packed_qjl
-    return packed_qjl(z.contiguous(), packed.contiguous(), norms.contiguous(), d)
+    return packed_qjl(z.contiguous(), packed.contiguous(), norms.contiguous(), d,
+                      qjl_correction=qjl_correction)
 
 
 def qjl_triton_legacy(z: torch.Tensor, packed: torch.Tensor,
-                      norms: torch.Tensor, d: int) -> torch.Tensor:
+                      norms: torch.Tensor, d: int, *, qjl_correction: bool = True) -> torch.Tensor:
     if not z.is_cuda:
         raise RuntimeError("Triton backend requires CUDA")
     from .triton_kernel import packed_qjl_legacy
-    return packed_qjl_legacy(z.contiguous(), packed.contiguous(), norms.contiguous(), d)
+    return packed_qjl_legacy(z.contiguous(), packed.contiguous(), norms.contiguous(), d,
+                             qjl_correction=qjl_correction)
 
 
 def qjl_triton_fused_gate_up(z: torch.Tensor, gate: "PackedResidual",
                              up: "PackedResidual", output_dtype: torch.dtype):
     from .triton_kernel import packed_qjl_fused_gate_up
+    if gate.qjl_correction != up.qjl_correction:
+        raise ValueError("fused Gate/Up require the same QJL correction convention")
     gate_y, up_y = packed_qjl_fused_gate_up(
-        z.contiguous(), gate.packed, gate.norms, up.packed, up.norms, gate.d)
+        z.contiguous(), gate.packed, gate.norms, up.packed, up.norms, gate.d,
+        qjl_correction=gate.qjl_correction)
     return gate_y.to(output_dtype), up_y.to(output_dtype)
 
 
 class PackedResidual(nn.Module):
     def __init__(self, packed: torch.Tensor, norms: torch.Tensor, input_dim: int,
-                 d: int, bank: ProjectionBank, backend: str = "triton"):
+                 d: int, bank: ProjectionBank, backend: str = "triton",
+                 *, qjl_correction: bool = True):
         super().__init__()
         if backend not in ("triton", "triton_legacy", "reference"):
             raise ValueError(f"unknown QJL backend: {backend}")
         self.register_buffer("packed", packed.contiguous())
         self.register_buffer("norms", norms.contiguous())
         self.input_dim, self.d, self.backend = input_dim, d, backend
+        self.qjl_correction = qjl_correction
         self.bank = bank
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -140,11 +149,14 @@ class PackedResidual(nn.Module):
     def forward_projected(self, z: torch.Tensor, output_dtype: torch.dtype,
                           leading_shape=None) -> torch.Tensor:
         if self.backend == "triton":
-            y = qjl_triton(z, self.packed, self.norms, self.d)
+            y = qjl_triton(z, self.packed, self.norms, self.d,
+                           qjl_correction=self.qjl_correction)
         elif self.backend == "triton_legacy":
-            y = qjl_triton_legacy(z, self.packed, self.norms, self.d)
+            y = qjl_triton_legacy(z, self.packed, self.norms, self.d,
+                                  qjl_correction=self.qjl_correction)
         else:
-            y = qjl_reference(z, self.packed, self.norms, self.d)
+            y = qjl_reference(z, self.packed, self.norms, self.d,
+                              qjl_correction=self.qjl_correction)
         if leading_shape is None:
             leading_shape = z.shape[:-1]
         return y.reshape(*leading_shape, self.packed.shape[0]).to(output_dtype)

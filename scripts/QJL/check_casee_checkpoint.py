@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 
 import torch
 from rescode.qjl.activation_alignment import AlignedBundledBaseExpert
+from rescode.qjl.activation_bundle_model import CASE_E_SCALE_CONVENTION
 from rescode.qjl.base_bundle_model import LowRankCorrection
 from rescode.qjl.codebook_model import bank_for
 from rescode.qjl.core import PackedResidual
@@ -23,6 +24,7 @@ def main():
     args = parser.parse_args()
     base = torch.load(args.checkpoint / "base_E_r256.pt", map_location="cpu", weights_only=False)
     factor = torch.load(args.checkpoint / "factor_E_r256.pt", map_location="cpu", weights_only=False)
+    qjl_correction = base.get("scale_convention") != CASE_E_SCALE_CONVENTION
     device = torch.device("cuda")
     banks = {}
     torch.manual_seed(31)
@@ -37,7 +39,8 @@ def main():
                 bank = bank_for(banks, cols, d / cols, 0)
                 group = part["group_id"][expert_id]
                 bases[key] = PackedResidual(part["sketches"][group].to(device),
-                    part["scales"][expert_id].to(device), cols, d, bank, backend)
+                    part["scales"][expert_id].to(device), cols, d, bank, backend,
+                    qjl_correction=qjl_correction)
                 item = factor["projections"][key][expert_id]
                 corrections[key] = LowRankCorrection(item["u"].to(device), item["v"].to(device))
                 if expert_id in part.get("rotations", {}):

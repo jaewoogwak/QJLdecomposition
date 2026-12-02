@@ -29,6 +29,7 @@ from .residual_bundle_model import hamming_agreement, make_pairs
 from .activation_refine_kernel import available as fused_refinement_available, fused_block
 
 FORMAT = "activation-aware-qjl-group-v1"
+CASE_E_SCALE_CONVENTION = "raw-sign-projection-v1"
 KEYS = ("gate", "up", "down")
 CASES = ("A", "B", "C", "D", "E")
 SQRT_PI_HALF = math.sqrt(math.pi / 2)
@@ -99,8 +100,9 @@ def vote(signs, seed, weights=None):
                                    _random_ties(scores.shape, seed, scores.device)))
 
 
-def unscaled_base(signs, g):
-    return SQRT_PI_HALF / g.shape[1] * (signs.float().mul(2).sub(1) @ g.float().T)
+def unscaled_base(signs, g, *, qjl_correction=True):
+    raw = signs.float().mul(2).sub(1) @ g.float().T
+    return SQRT_PI_HALF / g.shape[1] * raw if qjl_correction else raw
 
 
 def regularized_roots(c, ridge):
@@ -192,7 +194,7 @@ def refinement_geometry(weights, covariances, g, *, individual_signs=None,
 
 def refine_group(signs, weights, covariances, scales, factors, g, *, sweeps=1,
                  block_size=32, row_chunk=64, conflict_only=True, geometry=None,
-                 fused=True):
+                 fused=True, qjl_correction=True):
     """Vectorized block descent with exact group-loss acceptance per row.
 
     Candidate flips use the exact single-bit delta. Simultaneous candidates in
@@ -204,7 +206,7 @@ def refine_group(signs, weights, covariances, scales, factors, g, *, sweeps=1,
     h = signs.clone()
     rows, d = h.shape
     row_chunk = row_chunk or rows
-    a = SQRT_PI_HALF / d
+    a = SQRT_PI_HALF / d if qjl_correction else 1.
     geometry = geometry if geometry is not None else refinement_geometry(weights, covariances, g)
     cg, kg = geometry["cg"], geometry["gram"]
     diagonal, denominator = geometry["diagonal"], geometry["denominator"]
@@ -317,8 +319,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     factor = {case: {"format": FORMAT, "layer": layer, "case": case, "rank": max_rank,
                      "projections": {}} for case in (() if only_e else ("C", "D"))}
     factor["E"] = {rank: {"format": FORMAT, "layer": layer, "case": "E", "rank": rank,
+                          "scale_convention": CASE_E_SCALE_CONVENTION,
                           "projections": {}} for rank in ranks}
     refined = {rank: {"format": FORMAT, "layer": layer, "case": "E", "rank": rank,
+                      "scale_convention": CASE_E_SCALE_CONVENTION,
                       "projections": {}} for rank in ranks}
     records, spectra = [], {}
     shared_input_cache = {}
@@ -536,7 +540,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                          [si[:, None].square() * pi[None, :] for si, pi in zip(s, p)])
             code = ({"A": majority, "B": aware} if not only_e else {"B": aware})
             scales = {}
-            unscaled_by_case = {case: unscaled_base(bits, g) for case, bits in code.items()}
+            unscaled_by_case = {case: unscaled_base(
+                bits, g, qjl_correction=not (only_e and case == "B"))
+                for case, bits in code.items()}
             for case in code:
                 unscaled = unscaled_by_case[case]
                 scales[case] = [optimized_scale(wi, unscaled, ci) for wi, ci in zip(w, c)]
@@ -549,10 +555,21 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             base_losses = {case: [cached_activation_loss(wi, bi, ci, den)
                                   for wi, bi, ci, den in zip(w, base_approx[case], c, denominators)]
                            for case in code}
+            if "E" in config["cases"]:
+                if only_e:
+                    e_scales, e_base, e_residual = (scales["B"], base_approx["B"],
+                                                     residual["B"])
+                else:
+                    e_unscaled = unscaled_base(aware, g, qjl_correction=False)
+                    e_scales = [optimized_scale(wi, e_unscaled, ci)
+                                for wi, ci in zip(w, c)]
+                    e_base = [si[:, None] * e_unscaled for si in e_scales]
+                    e_residual = [wi - bi for wi, bi in zip(w, e_base)]
             stage_end("base_voting_and_scale_seconds", base_started)
             f = {case: [] for case in ("C", "D")}
             d_singular = {}
             source_energies = {}
+            e_factors, e_singular, e_source_energies = [], {}, {}
             pair_agreement = (sum(float((members_sign[i] == members_sign[j]).float().mean())
                                   for i in range(len(members)) for j in range(i + 1, len(members))) /
                               (len(members) * (len(members) - 1) / 2))
@@ -578,6 +595,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         spectra[f"{key}_{expert_id}_{case}"] = singular.cpu().numpy()
                     if case == "D":
                         d_singular[local] = singular
+                        if only_e:
+                            e_factors.append((u, v))
+                            e_singular[local] = singular
+                            e_source_energies[local] = float(spectrum_energy)
                     ordinary_metrics = {}
                     if full_diagnostics and alignment and case == "D" and not only_e:
                         ordinary_started = stage_start()
@@ -629,6 +650,19 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "weight_relative_error": float((w[local] - approx).norm() /
                                                                        w[local].norm().clamp_min(1e-30)),
                                         **extra})
+                if "E" in config["cases"] and not only_e:
+                    svd_started = stage_start()
+                    u, v, singular, _, spectrum_energy = svd_factors(
+                        e_residual[local], max_rank, c[local], config["ridge"],
+                        config["svd_method"],
+                        oversample=config.get("svd_oversample", 16),
+                        roots=roots[local], niter=config.get("svd_niter", 2),
+                        seed=_svd_seed(config, layer, key, expert_id, "D", max_rank),
+                        return_source_energy=True)
+                    stage_end("svd_D_for_E_seconds", svd_started)
+                    e_factors.append((u, v))
+                    e_singular[local] = singular
+                    e_source_energies[local] = float(spectrum_energy)
             if "E" in config["cases"]:
                 geometry_started = stage_start()
                 geometry = (refinement_geometry(w, c, g, individual_signs=members_sign,
@@ -636,18 +670,18 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             if config["refine_sweeps"] else None)
                 stage_end("refinement_geometry_seconds", geometry_started)
                 for rank in ranks:
-                    d_factors = [(u[:, :rank], v[:rank]) for u, v in f["D"]]
+                    d_factors = [(u[:, :rank], v[:rank]) for u, v in e_factors]
                     refine_started = stage_start()
                     refine_wall_started = time.perf_counter()
-                    refined_code, refinement = refine_group(aware, w, c, scales["B"], d_factors, g,
+                    refined_code, refinement = refine_group(aware, w, c, e_scales, d_factors, g,
                         sweeps=config["refine_sweeps"], block_size=config["refine_block"],
                         row_chunk=config.get("refine_row_chunk", config["row_chunk"]),
                         conflict_only=config["conflict_only"],
-                        geometry=geometry)
+                        geometry=geometry, qjl_correction=False)
                     refine_wall_seconds = time.perf_counter() - refine_wall_started
                     stage_end("bit_refinement_seconds", refine_started)
                     reoptimization_started = stage_start()
-                    unscaled = unscaled_base(refined_code, g)
+                    unscaled = unscaled_base(refined_code, g, qjl_correction=False)
                     refined_scale = [optimized_scale(wi - ui.float() @ vi.float(), unscaled, ci)
                                      for wi, ci, (ui, vi) in zip(w, c, d_factors)]
                     proposal = []
@@ -661,7 +695,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             seed=_svd_seed(config, layer, key, expert_id, "E", rank),
                             return_source_energy=True)
                         stage_end("svd_E_seconds", svd_started)
-                        before = cached_activation_loss(w[local], base_approx["B"][local] +
+                        before = cached_activation_loss(w[local], e_base[local] +
                             d_factors[local][0].float() @ d_factors[local][1].float(), c[local], denominators[local])
                         after = cached_activation_loss(w[local], refined_scale[local][:, None] * unscaled +
                                                 u.float() @ v.float(), c[local], denominators[local])
@@ -674,16 +708,16 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         u, v, energy, before, after, singular, source_energy = proposal[local]
                         if rollback:
                             u, v = d_factors[local]
-                            singular = d_singular[local]
-                            source_energy = source_energies[("D", local)]
+                            singular = e_singular[local]
+                            source_energy = e_source_energies[local]
                             energy = float(singular[:rank].square().sum() /
                                            max(source_energy, 1e-30))
-                        parts_e[rank]["scales"][expert_id] = (scales["B"][local] if rollback
+                        parts_e[rank]["scales"][expert_id] = (e_scales[local] if rollback
                                                                else refined_scale[local]).cpu()
                         factor["E"][rank]["projections"][key][expert_id] = {"u": u.cpu(), "v": v.cpu()}
                         if full_diagnostics:
                             spectra[f"{key}_{expert_id}_E_r{rank}"] = singular.cpu().numpy()
-                        final_base = (base_approx["B"][local] if rollback else
+                        final_base = (e_base[local] if rollback else
                                       refined_scale[local][:, None] * unscaled)
                         approximation = final_base + u.float() @ v.float()
                         base_loss = cached_activation_loss(w[local], final_base, c[local], denominators[local])
@@ -783,7 +817,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             profile[name] = profile.get(name, 0.) + started.elapsed_time(ended) / 1000.
     if profile is not None:
         profile["activation_aware_residual_svd_seconds"] = (
-            profile.get("svd_D_seconds", 0.) + profile.get("svd_E_seconds", 0.))
+            profile.get("svd_D_seconds", 0.) + profile.get("svd_D_for_E_seconds", 0.) +
+            profile.get("svd_E_seconds", 0.))
     return base, factor, refined, records, spectra
 
 
@@ -791,6 +826,13 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
     if base_state.get("format") != FORMAT or (factor_state is not None and
                                              factor_state.get("format") != FORMAT):
         raise ValueError("wrong activation bundle format")
+    case_e = base_state.get("case") == "E"
+    if case_e and (base_state.get("scale_convention") != CASE_E_SCALE_CONVENTION or
+                   (factor_state is not None and factor_state.get("scale_convention") !=
+                    CASE_E_SCALE_CONVENTION) or
+                   config.get("case_e_scale_convention", CASE_E_SCALE_CONVENTION) !=
+                   CASE_E_SCALE_CONVENTION):
+        raise ValueError("Case E checkpoint uses an incompatible scaling convention")
     device = next(block.parameters()).device
     n = len(block.experts)
     shared = {}
@@ -806,7 +848,8 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
             cols = part["shape"][1]
             bank = bank_for(banks, cols, config["qjl_d_factor"], config["projection_seed"])
             bases[key] = PackedResidual(shared[key][part["group_id"][expert_id]],
-                part["scales"][expert_id].to(device), cols, bank.d, bank, backend)
+                part["scales"][expert_id].to(device), cols, bank.d, bank, backend,
+                qjl_correction=not case_e)
             if expert_id in part.get("rotations", {}):
                 stored = part["rotations"][expert_id]
                 rotations[key] = ({"type": "butterfly", "angles": stored["angles"].to(device)}

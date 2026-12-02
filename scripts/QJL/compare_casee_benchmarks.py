@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import torch
-from rescode.qjl.activation_bundle_model import unscaled_base
+from rescode.qjl.activation_bundle_model import (CASE_E_SCALE_CONVENTION,
+                                                 unscaled_base)
 from rescode.qjl.activation_alignment import rotate_rows
 from rescode.qjl.codebook_model import bank_for
 from rescode.qjl.core import unpack_signs
@@ -75,19 +76,21 @@ def main():
                 max_abs_factor = max(max_abs_factor, float((fa[name].float() -
                                                            fb[name].float()).abs().max()))
 
-            def matrix(part, factors):
+            def matrix(state, part, factors):
                 packed = part["sketches"][part["group_id"][expert]].to(device)
                 bits = unpack_signs(packed, d)
                 scale = part["scales"][expert].to(device)
                 item = factors["projections"][projection][expert]
-                aligned = (scale[:, None] * unscaled_base(bits, g) +
+                aligned = (scale[:, None] * unscaled_base(
+                    bits, g, qjl_correction=state.get("scale_convention") !=
+                    CASE_E_SCALE_CONVENTION) +
                            item["u"].to(device).float() @ item["v"].to(device).float())
                 rotation = part.get("rotations", {}).get(expert)
                 return rotate_rows(aligned, rotation.to(device) if rotation is not None
                                    else None, inverse=True)
 
-            ma = matrix(pa, factor_a)
-            mb = matrix(pb, factor_b)
+            ma = matrix(base_a, pa, factor_a)
+            mb = matrix(base_b, pb, factor_b)
             difference = (ma - mb).float()
             max_rel_weight = max(max_rel_weight, float(difference.norm() /
                                                      ma.float().norm().clamp_min(1e-30)))

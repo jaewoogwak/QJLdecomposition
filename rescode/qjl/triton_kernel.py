@@ -10,7 +10,7 @@ import triton.language as tl
 @triton.jit
 def _packed_dot_legacy(Z, B, NORM, OUT, D: tl.constexpr, M: tl.constexpr,
                        BYTE_STRIDE: tl.constexpr, BLOCK_D: tl.constexpr,
-                       BLOCK_M: tl.constexpr):
+                       BLOCK_M: tl.constexpr, APPLY_CORRECTION: tl.constexpr):
     token = tl.program_id(0)
     rows = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
     ds = tl.arange(0, BLOCK_D)
@@ -25,7 +25,9 @@ def _packed_dot_legacy(Z, B, NORM, OUT, D: tl.constexpr, M: tl.constexpr,
         sign = bit.to(tl.float32) * 2.0 - 1.0
         acc += zb[None, :] * sign
     norm = tl.load(NORM + rows, rows < M, other=0)
-    y = tl.sum(acc, axis=1) * norm * (1.2533141373155001 / D)
+    y = tl.sum(acc, axis=1) * norm
+    if APPLY_CORRECTION:
+        y *= 1.2533141373155001 / D
     tl.store(OUT + token * M + rows, y, rows < M)
 
 
@@ -34,7 +36,7 @@ def _packed_dot_legacy(Z, B, NORM, OUT, D: tl.constexpr, M: tl.constexpr,
 def _packed_tiled(Z, PG, PU, NG, NU, OUT,
                   M, N: tl.constexpr, D: tl.constexpr,
                   BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                  FUSED: tl.constexpr):
+                  FUSED: tl.constexpr, APPLY_CORRECTION: tl.constexpr):
     row = tl.program_id(0) * BN + tl.arange(0, BN)
     token = tl.program_id(1) * BM + tl.arange(0, BM)
     gate_acc = tl.full((BM, BN), 0, tl.float32)
@@ -56,12 +58,16 @@ def _packed_tiled(Z, PG, PU, NG, NU, OUT,
             up_acc = tl.dot(z, tl.trans(up_sign.to(tl.float32)), up_acc,
                             input_precision="tf32x3")
     gate_norm = tl.load(NG + row, row < N, other=0).to(tl.float32)
-    gate = gate_acc * gate_norm[None, :] * (1.2533141373155001 / D)
+    gate = gate_acc * gate_norm[None, :]
+    if APPLY_CORRECTION:
+        gate *= 1.2533141373155001 / D
     tl.store(OUT + token[:, None] * N + row[None, :], gate,
              (token[:, None] < M) & (row[None, :] < N))
     if FUSED:
         up_norm = tl.load(NU + row, row < N, other=0).to(tl.float32)
-        up = up_acc * up_norm[None, :] * (1.2533141373155001 / D)
+        up = up_acc * up_norm[None, :]
+        if APPLY_CORRECTION:
+            up *= 1.2533141373155001 / D
         tl.store(OUT + M * N + token[:, None] * N + row[None, :], up,
                  (token[:, None] < M) & (row[None, :] < N))
 
@@ -80,16 +86,17 @@ def _check(z, packed, norms, d):
 
 
 def packed_qjl_legacy(z: torch.Tensor, packed: torch.Tensor,
-                      norms: torch.Tensor, d: int) -> torch.Tensor:
+                      norms: torch.Tensor, d: int, *, qjl_correction: bool = True) -> torch.Tensor:
     """The original ResCode kernel, retained for direct comparison."""
     _check(z, packed, norms, d)
     out = torch.empty((z.shape[0], packed.shape[0]), device=z.device, dtype=torch.float32)
     _packed_dot_legacy[(z.shape[0], triton.cdiv(packed.shape[0], 8))](
-        z, packed, norms, out, d, packed.shape[0], packed.shape[1], 256, 8)
+        z, packed, norms, out, d, packed.shape[0], packed.shape[1], 256, 8,
+        qjl_correction)
     return out
 
 
-def _run_tiled(z, gate, gate_norms, up, up_norms, d, fused):
+def _run_tiled(z, gate, gate_norms, up, up_norms, d, fused, qjl_correction):
     _check(z, gate, gate_norms, d)
     if fused:
         _check(z, up, up_norms, d)
@@ -104,26 +111,29 @@ def _run_tiled(z, gate, gate_norms, up, up_norms, d, fused):
         return out
     _packed_tiled[(triton.cdiv(n, 32), triton.cdiv(m, 16))](
         z, gate, up, gate_norms, up_norms, out,
-        m, n, d, 16, 32, 128, fused, num_warps=4)
+        m, n, d, 16, 32, 128, fused, qjl_correction, num_warps=4)
     return out
 
 
 def packed_qjl(z: torch.Tensor, packed: torch.Tensor,
-               norms: torch.Tensor, d: int) -> torch.Tensor:
+               norms: torch.Tensor, d: int, *, qjl_correction: bool = True) -> torch.Tensor:
     """FP32 scaled QJL output with direct packed decode."""
     # The original FP32 reduction is faster for short expert batches and
     # small projection dimensions on the measured Blackwell GPU.
     if z.shape[0] <= 20 or d <= 256:
-        return packed_qjl_legacy(z, packed, norms, d)
-    return _run_tiled(z, packed, norms, packed, norms, d, False)
+        return packed_qjl_legacy(z, packed, norms, d, qjl_correction=qjl_correction)
+    return _run_tiled(z, packed, norms, packed, norms, d, False, qjl_correction)
 
 
 def packed_qjl_fused_gate_up(z: torch.Tensor, gate: torch.Tensor,
                              gate_norms: torch.Tensor, up: torch.Tensor,
-                             up_norms: torch.Tensor, d: int):
+                             up_norms: torch.Tensor, d: int,
+                             *, qjl_correction: bool = True):
     """Fuse Gate/Up for large batches; retain the faster short-batch path."""
     if z.shape[0] <= 20 or d <= 256:
-        return (packed_qjl_legacy(z, gate, gate_norms, d),
-                packed_qjl_legacy(z, up, up_norms, d))
-    outputs = _run_tiled(z, gate, gate_norms, up, up_norms, d, True)
+        return (packed_qjl_legacy(z, gate, gate_norms, d,
+                                  qjl_correction=qjl_correction),
+                packed_qjl_legacy(z, up, up_norms, d,
+                                  qjl_correction=qjl_correction))
+    outputs = _run_tiled(z, gate, gate_norms, up, up_norms, d, True, qjl_correction)
     return outputs[0], outputs[1]

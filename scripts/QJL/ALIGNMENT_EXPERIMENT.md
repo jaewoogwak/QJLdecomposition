@@ -184,7 +184,7 @@ cd /home/jaewoo/QJLdecomposition
   --mode compress \
   --model-path /home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat \
   --cache-dir results/activation_bundle/shared_cache_v2 \
-  --output-dir results/activation_bundle/casee_gpa256_optimized \
+  --output-dir results/activation_bundle/casee_gpa256_rawbase \
   --layers all --cases E --group-size 3 --pairing similarity \
   --qjl-d-factor 2 --rank 256 --svd-method exact \
   --alignment True --alignment-block-size 256 \
@@ -194,16 +194,16 @@ cd /home/jaewoo/QJLdecomposition
 .venv/bin/python scripts/QJL/run_activation_bundle.py \
   --mode eval --case E --rank 256 \
   --model-path /home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat \
-  --checkpoint-dir results/activation_bundle/casee_gpa256_optimized/checkpoint \
-  --output-dir results/activation_bundle/casee_gpa256_optimized \
+  --checkpoint-dir results/activation_bundle/casee_gpa256_rawbase/checkpoint \
+  --output-dir results/activation_bundle/casee_gpa256_rawbase \
   --alignment True --alignment-block-size 256 \
   --backend triton --task arc_easy,arc_challenge \
   --eval-batch-size 16 --eval-limit 0 --resume
 
 .venv/bin/python scripts/QJL/run_activation_bundle.py \
   --mode report \
-  --output-dir results/activation_bundle/casee_gpa256_optimized \
-  --checkpoint-dir results/activation_bundle/casee_gpa256_optimized/checkpoint \
+  --output-dir results/activation_bundle/casee_gpa256_rawbase \
+  --checkpoint-dir results/activation_bundle/casee_gpa256_rawbase/checkpoint \
   --cache-dir results/activation_bundle/shared_cache_v2
 ```
 
@@ -291,3 +291,29 @@ that results directory. The 11.5 GB packed checkpoint tensor shards and
 calibration covariance cache remain on the server and are excluded from Git.
 After this optimization, the complete `tests` suite passed: 210 tests and
 20 subtests, with one tensor-to-scalar warning.
+
+### Case E raw-base scale convention
+
+The current Case E implementation reconstructs `diag(a_i) H_g G^T` and fits
+`a_i` against this raw base. The former convention used
+`diag(a_i) sqrt(pi/2)/D H_g G^T`. For a fixed shared sketch, the expected
+scale relation is `a_new = sqrt(pi/2)/D * a_old`. Bit importance still uses
+the original weight row L2 norm. Grouping, alignment, bundling, residual SVD,
+bit-refinement decisions and rollback are unchanged; A–D and other QJL
+implementations still use the corrected QJL kernel by default.
+
+New Case E manifests and base/factor shards record
+`case_e_scale_convention=raw-sign-projection-v1`. Eval rejects the old Case E
+manifest and loading rejects old E shards, preventing the two scale meanings
+from being mixed. Use the new `casee_gpa256_rawbase` output directory in the
+commands above. The existing `casee_gpa256_optimized` run and benchmark data
+in this repository remain measurements of the **old** convention. Calibration
+covariance shards contain no Case E row scales and remain reusable.
+
+Validation on the server: the full test suite passed 216 tests and 20
+subtests; the final added Case E convention tests passed 7/7. A fixed tiny
+aligned Case E run before and after the change had maximum row-scale relation
+error `7.45e-9`, shared-base difference `5.96e-8`, and identical BF16 final
+output, packed sketch, BF16 residual factors, and rotations. In an A–E tiny
+ablation, A/B sketches and scales and C/D factors were exactly unchanged.
+No full-model recompression or evaluation was run for this convention change.
