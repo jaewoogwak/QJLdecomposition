@@ -11,6 +11,8 @@ lock_file="${repo_dir}/requirements-rescode.lock"
 uv_version="0.13.4"
 python_version="3.10.22"
 pytorch_index="https://download.pytorch.org/whl/cu128"
+model_path="${QWEN_MODEL_PATH:-/home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat}"
+model_revision="ec052fda178e241c7c443468d2fa1db6618996be"
 
 if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
     echo "setup.sh requires Linux x86_64 (the platform of the pinned CUDA wheels)." >&2
@@ -89,6 +91,30 @@ if not torch.cuda.is_available():
 torch.ones(1, device="cuda").add_(1)
 torch.cuda.synchronize()
 print(f"GPU check passed: {torch.cuda.get_device_name(0)}")
+PY
+
+"${env_dir}/bin/python" - "${model_path}" "${model_revision}" <<'PY'
+import json
+import pathlib
+import sys
+
+from huggingface_hub import snapshot_download
+
+model_path = pathlib.Path(sys.argv[1]).expanduser().resolve()
+revision = sys.argv[2]
+snapshot_download(
+    repo_id="Qwen/Qwen1.5-MoE-A2.7B-Chat",
+    revision=revision,
+    local_dir=model_path,
+)
+index = model_path / "model.safetensors.index.json"
+if not index.is_file():
+    raise RuntimeError(f"Qwen model index missing after download: {index}")
+shards = set(json.loads(index.read_text())["weight_map"].values())
+missing = sorted(name for name in shards if not (model_path / name).is_file())
+if missing:
+    raise RuntimeError(f"Qwen model shards missing after download: {missing}")
+print(f"Qwen model ready: {model_path} (revision {revision}, {len(shards)} shards)")
 PY
 
 echo "ResCode environment ready: ${env_dir}"

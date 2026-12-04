@@ -208,7 +208,9 @@ def original_space_metrics(weight, aligned_approximation, rotation,
 class BlockRotation(nn.Module):
     def __init__(self, q):
         super().__init__()
-        self.register_buffer("q", q.float().contiguous())
+        # Checkpoint rotations are BF16. Keep that storage precision resident;
+        # right_rotate casts only the active block to FP32 for arithmetic.
+        self.register_buffer("q", q.contiguous())
 
     def forward(self, x):
         return right_rotate(x, self.q).to(x.dtype)

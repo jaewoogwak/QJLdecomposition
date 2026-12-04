@@ -22,25 +22,12 @@ bash setup.sh
 source .venv/bin/activate
 ```
 
-The included `setup.sh` is identical to the one on ResCode's
-`qjl-residual-scale` branch. It installs the pinned packages from
-`requirements-rescode.lock` without cloning ResCode. Its optional environment
-directory variable is still named `RESCODE_ENV_DIR` for compatibility.
-
-Download the model revision expected by the scripts:
-
-```bash
-.venv/bin/python - <<'PY'
-from huggingface_hub import snapshot_download
-snapshot_download(
-    repo_id="Qwen/Qwen1.5-MoE-A2.7B-Chat",
-    revision="ec052fda178e241c7c443468d2fa1db6618996be",
-)
-PY
-```
-
-If the model is stored elsewhere, pass its snapshot directory with
-`--model-path`.
+`setup.sh` installs the pinned packages from `requirements-rescode.lock`, checks
+CUDA, and downloads the pinned Qwen model revision to
+`/home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat`. Re-running setup reuses the
+downloaded files. Set `RESCODE_ENV_DIR` to change the environment location or
+`QWEN_MODEL_PATH` to change the model destination; pass that destination to
+`--model-path` when running experiments.
 
 ## Compress and evaluate
 

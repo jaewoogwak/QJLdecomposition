@@ -2,7 +2,7 @@
 import torch
 import pytest
 
-from rescode.qjl.activation_alignment import block_gpa, right_rotate, rotate_covariance
+from rescode.qjl.activation_alignment import BlockRotation, block_gpa, right_rotate, rotate_covariance
 from rescode.qjl.activation_bundle_model import compress_layer, install_layer, checkpoint_sizes
 from test_activation_bundle import TinyModel, calibration, config
 
@@ -34,6 +34,20 @@ def test_block_gpa_recovers_known_rotations():
         block_gpa(weights, 0)
 
 
+def test_block_rotation_keeps_stored_dtype_and_fp32_arithmetic():
+    torch.manual_seed(25)
+    q = torch.linalg.qr(torch.randn(2, 4, 4))[0].to(torch.bfloat16)
+    x = torch.randn(3, 8, dtype=torch.bfloat16)
+    rotation = BlockRotation(q)
+    assert rotation.q.dtype == torch.bfloat16
+    torch.testing.assert_close(rotation(x), right_rotate(x, q).to(x.dtype))
+    if torch.cuda.is_available():
+        gpu_rotation = BlockRotation(q.cuda())
+        assert gpu_rotation.q.dtype == torch.bfloat16
+        assert gpu_rotation.q.untyped_storage().nbytes() == q.numel() * 2
+        torch.testing.assert_close(gpu_rotation(x.cuda()).cpu(), rotation(x))
+
+
 def test_case_e_alignment_checkpoint_and_forward(tmp_path):
     torch.manual_seed(4)
     model = TinyModel()
@@ -54,6 +68,9 @@ def test_case_e_alignment_checkpoint_and_forward(tmp_path):
     assert all(r["row_cosine_after"] >= r["row_cosine_before"] - 1e-5 for r in rows)
     install_layer(block, state, factor["E"][3], cfg, banks, "reference")
     for i, expert in enumerate(block._compact_experts):
+        if hasattr(expert, "rotations"):
+            assert all(rotation.q.dtype == torch.bfloat16
+                       for rotation in expert.rotations.values())
         x = torch.randn(2, 8, dtype=torch.bfloat16)
         y = expert(x)
         assert y.shape == x.shape and torch.isfinite(y).all()
