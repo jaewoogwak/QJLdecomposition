@@ -1,0 +1,235 @@
+{
+  "model_revision": "ec052fda178e241c7c443468d2fa1db6618996be",
+  "layer": 0,
+  "experts": [
+    0,
+    2,
+    22
+  ],
+  "calibration_tokens": 582,
+  "heldout_tokens": 337,
+  "calibration_text_sha256": "77e929d10e50f9c3941b5a3755cf4866c329bd90769e9079600596e82f187737",
+  "heldout_text_sha256": "ec1668ba94e394e46e00e4dbf100f3f87437ad02f93d1d270226c109f54b9b50",
+  "settings": {
+    "format": "activation-aware-qjl-group-v1",
+    "layers": [
+      0
+    ],
+    "qjl_d_factor": 2.0,
+    "rank": 256,
+    "ranks": [
+      256
+    ],
+    "group_size": 3,
+    "pairing": "similarity",
+    "projection_seed": 0,
+    "pairing_seed": 0,
+    "bundle_seed": 0,
+    "ridge": 0.0001,
+    "svd_method": "exact",
+    "refine_sweeps": 1,
+    "refine_block": 32,
+    "refine_row_chunk": 256,
+    "conflict_only": true,
+    "row_chunk": 64,
+    "cases": [
+      "E"
+    ],
+    "alignment": true,
+    "alignment_block_size": 2048,
+    "offline_gpa": false,
+    "diagnostics": "minimal",
+    "spectrum_analysis": "none",
+    "gpa_cache_dir": null
+  },
+  "polar_comparison": {
+    "gate": {
+      "matrix_shape": [
+        3,
+        1408,
+        1408
+      ],
+      "qr_reduced": true,
+      "polar_relative_difference": 0.00025094658485613763,
+      "svd": {
+        "objective_sum": 3593.37890625,
+        "orthogonality_max": 0.000510143639985472,
+        "fallback_count": 0,
+        "qdwh_iterations": null
+      },
+      "qdwh": {
+        "objective_sum": 3592.71337890625,
+        "orthogonality_max": 5.93937670601008e-07,
+        "fallback_count": 0,
+        "qdwh_iterations": 5
+      }
+    },
+    "down": {
+      "matrix_shape": [
+        3,
+        1408,
+        1408
+      ],
+      "qr_reduced": false,
+      "polar_relative_difference": 0.00022555174655281007,
+      "svd": {
+        "objective_sum": 4843.220703125,
+        "orthogonality_max": 0.0004606418951880187,
+        "fallback_count": 0,
+        "qdwh_iterations": null
+      },
+      "qdwh": {
+        "objective_sum": 4842.2529296875,
+        "orthogonality_max": 7.549194833700312e-07,
+        "fallback_count": 0,
+        "qdwh_iterations": 5
+      }
+    }
+  },
+  "results": {
+    "legacy": {
+      "projections": {
+        "gate": {
+          "gpa_objective": 0.15192145109176636,
+          "gpa_iterations": 9,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.002677595242857933,
+          "aligned_wq_difference_from_legacy": 0.0,
+          "effective_weight_activation_l2_difference_from_legacy": 0.0,
+          "reconstruction_error_cosine_with_legacy": 0.9999999205271403
+        },
+        "up": {
+          "gpa_objective": 0.13357752561569214,
+          "gpa_iterations": 20,
+          "gpa_converged": false,
+          "q_stored_orthogonality_max": 0.0026918393559753895,
+          "aligned_wq_difference_from_legacy": 0.0,
+          "effective_weight_activation_l2_difference_from_legacy": 0.0,
+          "reconstruction_error_cosine_with_legacy": 1.0000000198682149
+        },
+        "down": {
+          "gpa_objective": 0.22305291891098022,
+          "gpa_iterations": 15,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.0024960595183074474,
+          "aligned_wq_difference_from_legacy": 0.0,
+          "effective_weight_activation_l2_difference_from_legacy": 0.0,
+          "reconstruction_error_cosine_with_legacy": 1.00000003973643
+        }
+      },
+      "gpa_fitting_seconds": 45.3528427734375,
+      "compression_seconds": 50.09226852469146,
+      "covariance_congruence_max_relative_error": 6.262415581659297e-07,
+      "ffn_output_relative_l2": 0.7672010064125061,
+      "ffn_output_difference_from_legacy": 0.0
+    },
+    "qr_svd": {
+      "projections": {
+        "gate": {
+          "gpa_objective": 0.152021586894989,
+          "gpa_iterations": 14,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.002479563234373927,
+          "aligned_wq_difference_from_legacy": 0.001565140439197421,
+          "effective_weight_activation_l2_difference_from_legacy": 0.22940263773004213,
+          "reconstruction_error_cosine_with_legacy": 0.8221790194511414
+        },
+        "up": {
+          "gpa_objective": 0.13368451595306396,
+          "gpa_iterations": 5,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.0024836366064846516,
+          "aligned_wq_difference_from_legacy": 0.0015715966777255137,
+          "effective_weight_activation_l2_difference_from_legacy": 0.2576953147848447,
+          "reconstruction_error_cosine_with_legacy": 0.8413617213567098
+        },
+        "down": {
+          "gpa_objective": 0.22305291891098022,
+          "gpa_iterations": 15,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.0024960595183074474,
+          "aligned_wq_difference_from_legacy": 0.0,
+          "effective_weight_activation_l2_difference_from_legacy": 0.0,
+          "reconstruction_error_cosine_with_legacy": 1.00000003973643
+        }
+      },
+      "gpa_fitting_seconds": 8.981693603515623,
+      "compression_seconds": 12.212614140473306,
+      "covariance_congruence_max_relative_error": 6.261357725634298e-07,
+      "ffn_output_relative_l2": 0.7690037488937378,
+      "ffn_output_difference_from_legacy": 0.25904250144958496
+    },
+    "qr_qdwh": {
+      "projections": {
+        "gate": {
+          "gpa_objective": 0.15234363079071045,
+          "gpa_iterations": 5,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.0023434243630617857,
+          "aligned_wq_difference_from_legacy": 0.001611505402252078,
+          "effective_weight_activation_l2_difference_from_legacy": 0.22940755759676298,
+          "reconstruction_error_cosine_with_legacy": 0.822201689084371
+        },
+        "up": {
+          "gpa_objective": 0.13402247428894043,
+          "gpa_iterations": 5,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.002343683736398816,
+          "aligned_wq_difference_from_legacy": 0.0016086601341764133,
+          "effective_weight_activation_l2_difference_from_legacy": 0.2579936931530635,
+          "reconstruction_error_cosine_with_legacy": 0.841363767782847
+        },
+        "down": {
+          "gpa_objective": 0.223341166973114,
+          "gpa_iterations": 20,
+          "gpa_converged": false,
+          "q_stored_orthogonality_max": 0.002344989450648427,
+          "aligned_wq_difference_from_legacy": 0.014119641234477362,
+          "effective_weight_activation_l2_difference_from_legacy": 0.0800917421778043,
+          "reconstruction_error_cosine_with_legacy": 0.9936739802360535
+        }
+      },
+      "gpa_fitting_seconds": 2.2873995056152348,
+      "compression_seconds": 5.59041537437588,
+      "covariance_congruence_max_relative_error": 6.26671464942774e-07,
+      "ffn_output_relative_l2": 0.7691500186920166,
+      "ffn_output_difference_from_legacy": 0.2633214294910431
+    },
+    "hybrid": {
+      "projections": {
+        "gate": {
+          "gpa_objective": 0.15150052309036255,
+          "gpa_iterations": 5,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.002667007502168417,
+          "aligned_wq_difference_from_legacy": 0.0015647889425357182,
+          "effective_weight_activation_l2_difference_from_legacy": 0.23009396468599638,
+          "reconstruction_error_cosine_with_legacy": 0.8224644859631857
+        },
+        "up": {
+          "gpa_objective": 0.13314127922058105,
+          "gpa_iterations": 5,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.002671940717846155,
+          "aligned_wq_difference_from_legacy": 0.0015628495408842962,
+          "effective_weight_activation_l2_difference_from_legacy": 0.25881969183683395,
+          "reconstruction_error_cosine_with_legacy": 0.8403554558753967
+        },
+        "down": {
+          "gpa_objective": 0.22305291891098022,
+          "gpa_iterations": 15,
+          "gpa_converged": true,
+          "q_stored_orthogonality_max": 0.0024960595183074474,
+          "aligned_wq_difference_from_legacy": 0.0,
+          "effective_weight_activation_l2_difference_from_legacy": 0.0,
+          "reconstruction_error_cosine_with_legacy": 1.00000003973643
+        }
+      },
+      "gpa_fitting_seconds": 7.8135791015625,
+      "compression_seconds": 11.033858216367662,
+      "covariance_congruence_max_relative_error": 6.250598971746513e-07,
+      "ffn_output_relative_l2": 0.7675855159759521,
+      "ffn_output_difference_from_legacy": 0.2612542510032654
+    }
+  }
+}

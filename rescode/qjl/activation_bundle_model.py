@@ -559,6 +559,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                      "pairing_seed": config["pairing_seed"],
                                      "alignment_block_size": config["alignment_block_size"],
                                      "gpa_solver": config.get("gpa_solver", "legacy"),
+                                     "gpa_completion_version": 2,
                                      "gpa_svd_driver": config.get("gpa_svd_driver", "gesvdj"),
                                      "gpa_polar_backend": config.get("gpa_polar_backend", "svd"),
                                      "dtype": "float32", "iterations": 20, "tolerance": 1e-5}

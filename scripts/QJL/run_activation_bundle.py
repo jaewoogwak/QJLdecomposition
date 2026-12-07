@@ -84,7 +84,7 @@ def arguments(argv=None):
     p.add_argument("--offline-gpa", nargs="?", const="true", default="false",
                    type=str.lower, choices=("true", "false"),
                    help="use GPA for Case E sketch fitting only; store original-space residuals")
-    p.add_argument("--gpa-solver", choices=("legacy", "qr-reduced", "auto"), default="legacy")
+    p.add_argument("--gpa-solver", choices=("legacy", "qr-reduced", "qr-hybrid", "auto"), default="legacy")
     p.add_argument("--gpa-svd-driver", choices=("auto", "gesvdj", "gesvd"), default="gesvdj")
     p.add_argument("--gpa-polar-backend", choices=("svd", "qdwh"), default="svd")
     p.add_argument("--gpa-cache-dir", type=Path)

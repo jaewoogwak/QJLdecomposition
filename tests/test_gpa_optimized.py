@@ -26,6 +26,37 @@ def test_qr_reduced_matches_legacy_objective_and_orthogonality():
         assert torch.allclose(a, b, atol=2e-4)
 
 
+def test_qr_hybrid_final_completion_reports_its_actual_objective():
+    generator = torch.Generator().manual_seed(71)
+    weights = [torch.randn(7, 12, generator=generator) for _ in range(3)]
+    rotations, metrics = block_gpa(weights, 12, solver="qr-hybrid",
+                                   polar_backend="qdwh")
+    normalized = torch.stack([torch.nn.functional.normalize(w, dim=1)
+                              for w in weights])
+    aligned = torch.stack([right_rotate(w, q)
+                           for w, q in zip(normalized, rotations)])
+    direct_loss = 1 - len(weights) * aligned.mean(0).square().sum() / normalized.square().sum()
+    assert metrics["gpa_solver_used"] == "qr-hybrid"
+    assert metrics["gpa_completion"] == "final_full_svd"
+    assert metrics["gpa_hybrid_completion_svd_count"] == len(weights)
+    assert metrics["alignment_gpa_loss"] == pytest.approx(float(direct_loss), abs=1e-6)
+    for rotation in rotations[1:]:
+        torch.testing.assert_close(rotation[0].T @ rotation[0], torch.eye(12), atol=2e-5,
+                                   rtol=2e-5)
+
+
+def test_qr_hybrid_selects_legacy_polar_for_nonreduced_blocks():
+    generator = torch.Generator().manual_seed(72)
+    weights = [torch.randn(12, 7, generator=generator) for _ in range(3)]
+    legacy, old = block_gpa(weights, 7, solver="legacy", polar_backend="svd")
+    hybrid, new = block_gpa(weights, 7, solver="qr-hybrid", polar_backend="qdwh")
+    assert new["alignment_gpa_loss"] == old["alignment_gpa_loss"]
+    assert new["alignment_converged"] == old["alignment_converged"]
+    assert new["gpa_hybrid_nonreduced_svd_count"] > 0
+    for actual, expected in zip(hybrid[1:], legacy[1:]):
+        torch.testing.assert_close(actual, expected)
+
+
 def test_qdwh_polar_matches_svd_or_falls_back():
     generator = torch.Generator().manual_seed(13)
     cross = torch.randn(2, 6, 6, generator=generator)

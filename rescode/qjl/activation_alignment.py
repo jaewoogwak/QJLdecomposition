@@ -56,6 +56,8 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
     """Fit FP32 block GPA, using an identity-padded final partial block."""
     if len(weights) < 2 or block_size < 1 or max_iterations < 1 or tol < 0:
         raise ValueError("invalid alignment group, block size or iteration count")
+    if solver not in ("legacy", "qr-reduced", "qr-hybrid", "auto"):
+        raise ValueError(f"unknown GPA solver: {solver}")
     m, n = weights[0].shape
     if any(w.shape != (m, n) for w in weights):
         raise ValueError("alignment weights must have the same shape")
@@ -124,11 +126,13 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
     driver_metadata = {}
     qdwh_fallbacks = 0
     qdwh_reasons = {}
+    hybrid_nonreduced_svd_count = 0
+    hybrid_completion_svd_count = 0
     for z in groups:
         block_total = z.square().sum().clamp_min(1e-30)
         initial_center = z.mean(0)
         initial_numerator += float((z - initial_center).square().sum())
-        reduced = solver in ("qr-reduced", "auto") and z.shape[-1] > m
+        reduced = solver in ("qr-reduced", "qr-hybrid", "auto") and z.shape[-1] > m
         if reduced:
             # Z_i^T=P_i[R_i;0]. The GPA center remains in the anchor's row
             # space, so the polar step needs only R_i C (m by m).
@@ -152,8 +156,14 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
                 driver_metadata.update(metadata)
             structurally_rank_deficient = (polar_backend == "qdwh" and not reduced and
                                            cross.shape[-1] > m)
-            actual_backend = "svd" if structurally_rank_deficient else polar_backend
+            # The hybrid keeps the legacy polar path for the non-reduced
+            # (Down) projection. QDWH is internally converged there, but its
+            # numerically different factor changes the outer GPA trajectory.
+            actual_backend = ("svd" if structurally_rank_deficient or
+                              (solver == "qr-hybrid" and not reduced) else polar_backend)
             q, polar_metadata = polar_factor(cross, driver, actual_backend)
+            if solver == "qr-hybrid" and not reduced and polar_backend == "qdwh":
+                hybrid_nonreduced_svd_count += cross.numel() // (cross.shape[-1] ** 2)
             if structurally_rank_deficient:
                 count = cross.numel() // (cross.shape[-1] ** 2)
                 qdwh_fallbacks += count
@@ -173,13 +183,30 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
                     converged = True
                     break
             previous = loss
-        q = q @ q[0].transpose(-1, -2)
-        if reduced:
+        if reduced and solver == "qr-hybrid":
+            # The reduced center is expressed in the anchor's QR coordinates.
+            # Map it back before the one full-size SVD. Its rank-m row space
+            # determines the fitted alignment; the SVD supplies the otherwise
+            # unconstrained null-space completion used by legacy GPA.
+            anchor_frame = frame[0, ..., :, :m]
+            center_full = center @ anchor_frame.transpose(-1, -2)
+            full_cross = z.transpose(-1, -2) @ center_full
+            q = polar_factor(full_cross, driver, "svd")[0]
+            hybrid_completion_svd_count += full_cross.numel() // (full_cross.shape[-1] ** 2)
+            q = q @ q[0].transpose(-1, -2)
+        else:
+            q = q @ q[0].transpose(-1, -2)
+        if reduced and solver != "qr-hybrid":
             identity = torch.eye(z.shape[-1] - m, device=q.device, dtype=q.dtype)
             transforms = torch.zeros_like(frame)
             transforms[..., :m, :m] = q
             transforms[..., m:, m:] = identity
             q = frame @ transforms @ frame[0].transpose(-1, -2)
+        if reduced and solver == "qr-hybrid":
+            # Report the objective of the emitted rotations, including the
+            # final SVD step, rather than the preceding reduced iteration.
+            final_center = (z @ q).mean(0)
+            loss = float(1. - z.shape[0] * final_center.square().sum() / block_total)
         if q.shape[-1] < b:
             padded = torch.eye(b, device=q.device, dtype=q.dtype).expand(
                 len(weights), z.shape[1], b, b).clone()
@@ -198,7 +225,12 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
         "alignment_initial_objective": initial_numerator / float(total),
         "alignment_objective_relative_change": max(relative_changes, default=None),
         "alignment_converged": converged_all,
-        "gpa_solver_used": "qr-reduced" if any("qr_reduced" in x for x in solver_reasons) else "legacy",
+        "gpa_solver_used": (solver if any("qr_reduced" in x for x in solver_reasons)
+                            else "legacy"),
+        "gpa_completion": ("final_full_svd" if solver == "qr-hybrid" and
+                           any("qr_reduced" in x for x in solver_reasons) else "identity_or_full"),
+        "gpa_hybrid_nonreduced_svd_count": hybrid_nonreduced_svd_count,
+        "gpa_hybrid_completion_svd_count": hybrid_completion_svd_count,
         "gpa_solver_reasons": solver_reasons,
         "gpa_svd_driver_used": driver,
         "gpa_qdwh_fallback_count": qdwh_fallbacks,
