@@ -104,12 +104,14 @@ def test_gpa_intermediate_cache_resume_matches_fresh(tmp_path):
                                            second[1]["E"][3]["projections"][key][expert][factor])
 
 
-def test_qr_offline_and_aligned_freeze_same_base():
+@pytest.mark.parametrize("driver,backend", [("gesvdj", "svd"), ("gesvd", "qdwh")])
+def test_qr_offline_and_aligned_freeze_same_base(driver, backend):
     torch.manual_seed(31)
     model = TinyModel()
     options = config(("E",))
     options.update(group_size=3, alignment=True, alignment_block_size=8,
-                   gpa_solver="qr-reduced", diagnostics="minimal",
+                   gpa_solver="qr-reduced", gpa_svd_driver=driver,
+                   gpa_polar_backend=backend, diagnostics="minimal",
                    spectrum_analysis="none")
     _, _, aligned, _, _ = compress_layer(model.model.layers[0].mlp, 0,
                                          calibration(), options, {}, calibration())

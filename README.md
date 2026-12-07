@@ -546,6 +546,20 @@ For the optimized 24-layer experiment, use a fresh output directory:
     --output-dir results/activation_bundle/casee_full_gpa_offline_optimized_r256 --resume
 ```
 
+The command above uses conservative `auto` settings to preserve the legacy
+Jacobi sketch. To test the faster GPA path against **reconstruction and ARC
+quality** instead of sketch-bit identity, run a separate experiment with
+`--gpa-solver qr-reduced --gpa-svd-driver gesvd --gpa-polar-backend qdwh`.
+Use these same three flags for both the standard GPA Case E run and the
+Offline-only GPA Case E run, with separate output directories and the same
+calibration cache, seeds, rank, and refinement settings. Their final shared
+sketches and row scales then match each other; the Offline-only run still
+stores no rotation. Keep the legacy GPA result as a third, separate baseline.
+Compare calibration and held-out reconstruction errors before the full ARC
+evaluation, then compare ARC-E/ARC-C `acc` and `acc_norm` after evaluation.
+The 0/12/23 sampled groups had small reconstruction-loss differences, but
+full-model ARC parity has not yet been measured.
+
 ```bash
 python scripts/QJL/run_activation_bundle.py \
     --mode sweep --cases E --group-size 3 --pairing similarity \
