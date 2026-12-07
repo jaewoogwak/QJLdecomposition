@@ -28,6 +28,10 @@ from rescode.qjl.base_bundle_model import (FORMAT, compress_layer, checkpoint_si
 
 TASKS = "arc_easy,arc_challenge"
 ALL_TASKS = "winogrande,arc_easy,arc_challenge,boolq,hellaswag,mmlu,openbookqa,rte"
+DEFAULT_MODEL_PATH = Path("/home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat")
+DEFAULT_MODEL_REPO = "Qwen/Qwen1.5-MoE-A2.7B-Chat"
+# Match the model revision recorded in the existing Case E calibration manifest.
+DEFAULT_MODEL_REVISION = "ec052fda178e241c7c443468d2fa1db6618996be"
 
 
 def arguments(argv=None):
@@ -38,7 +42,7 @@ def arguments(argv=None):
     p.add_argument("--case", dest="legacy_case", choices=("original", "A", "B"),
                    help=argparse.SUPPRESS)
     p.add_argument("--model-path", type=Path,
-                   default=Path("/home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat"))
+                   default=DEFAULT_MODEL_PATH)
     p.add_argument("--layers", default="all")
     p.add_argument("--qjl-d-factor", type=float, default=2.0)
     p.add_argument("--rank", type=int, default=512)
@@ -76,9 +80,45 @@ def arguments(argv=None):
     return args
 
 
+def _missing_snapshot_files(source: Path):
+    required = {"config.json", "tokenizer_config.json", "tokenizer.json",
+                "model.safetensors.index.json"}
+    index = source / "model.safetensors.index.json"
+    if index.is_file():
+        try:
+            weight_map = json.loads(index.read_text())["weight_map"]
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError("empty weight map")
+            required.update(weight_map.values())
+        except (ValueError, KeyError, TypeError):
+            return ["model.safetensors.index.json (invalid)"]
+    return sorted(name for name in required if not (source / name).is_file() or
+                  (source / name).stat().st_size == 0)
+
+
+def ensure_model_snapshot(source: Path):
+    """Fetch the pinned default Qwen snapshot if any required file is absent."""
+    source = Path(source).expanduser().absolute()
+    missing = _missing_snapshot_files(source)
+    if not missing:
+        return source
+    if source != DEFAULT_MODEL_PATH:
+        raise FileNotFoundError(f"model snapshot incomplete: {source}; missing {missing}")
+    from huggingface_hub import snapshot_download
+    print(f"[model] downloading {DEFAULT_MODEL_REPO}@{DEFAULT_MODEL_REVISION} "
+          f"to {source} (missing {len(missing)} files)", flush=True)
+    snapshot_download(repo_id=DEFAULT_MODEL_REPO, revision=DEFAULT_MODEL_REVISION,
+                      local_dir=str(source),
+                      allow_patterns=["*.safetensors", "*.json", "*.txt", "*.py"],
+                      max_workers=4)
+    missing = _missing_snapshot_files(source)
+    if missing:
+        raise FileNotFoundError(f"model download incomplete: {source}; missing {missing}")
+    return source
+
+
 def load_model(source: Path, memory_fraction: float):
-    if not (source / "model.safetensors.index.json").is_file():
-        raise FileNotFoundError(f"model snapshot missing: {source}")
+    source = ensure_model_snapshot(source)
     max_memory = None
     if torch.cuda.is_available():
         max_memory = {i: int(torch.cuda.get_device_properties(i).total_memory * memory_fraction)

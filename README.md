@@ -511,6 +511,14 @@ Set `--model-path` and `--cache-dir` when the model snapshot and compatible
 calibration cache are outside their defaults. The cache is verified against
 the model, text sources, and selected layers before reuse. Add `--skip-eval`
 to run compression and reporting while leaving ARC evaluation for later.
+If the default model directory
+`/home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat` is missing or incomplete,
+the loader automatically downloads the safetensors, configuration, and
+tokenizer files from `Qwen/Qwen1.5-MoE-A2.7B-Chat` at revision
+`ec052fda178e241c7c443468d2fa1db6618996be` before loading. A custom
+`--model-path` must already contain a complete snapshot. Interrupted default
+downloads can be retried with the same command; existing complete files are
+reused.
 
 After all three runs finish, compare their overall and Gate/Up/Down metrics
 with a new report directory:

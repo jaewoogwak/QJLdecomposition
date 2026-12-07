@@ -39,7 +39,8 @@ from rescode.qjl.exponent_model import PROJECTIONS
 from rescode.qjl.base_bundle_analysis import StreamingRoutedMoments
 from rescode.qjl.activation_calibration import (FORMAT as CALIBRATION_FORMAT,
                                                 collect_layerwise, token_batches)
-from run_base_bundling import load_model, original_storage, save_csv, save_torch
+from run_base_bundling import (DEFAULT_MODEL_PATH, load_model, original_storage,
+                               save_csv, save_torch)
 
 DEFAULT_TASKS = "arc_easy,arc_challenge,hellaswag,winogrande"
 ALL_TASKS = "winogrande,arc_easy,arc_challenge,boolq,hellaswag,mmlu,openbookqa,rte"
@@ -48,7 +49,7 @@ ALL_TASKS = "winogrande,arc_easy,arc_challenge,boolq,hellaswag,mmlu,openbookqa,r
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=("calibrate", "compress", "eval", "sweep", "report", "alignment-study", "alignment-compare"), required=True)
-    p.add_argument("--model-path", type=Path, default=Path("/home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat"))
+    p.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
     p.add_argument("--output-dir", type=Path, default=Path("results/activation_bundle/d2n_k2"))
     p.add_argument("--checkpoint-dir", type=Path)
     p.add_argument("--cache-dir", type=Path)
