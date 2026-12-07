@@ -397,7 +397,8 @@ def analyze_offline_spectra(block, layer, calibration, config, banks, refined,
 
 @torch.no_grad()
 def compress_layer(block, layer, calibration, config, banks, heldout=None, profile=None,
-                   progress=None, alignment_history=None, analysis_rotations=None):
+                   progress=None, alignment_history=None, analysis_rotations=None,
+                   gpa_only=False):
     """Compress one layer; covariance and original weights die with this call."""
     n_experts = len(block.experts)
     k = config["group_size"]
@@ -416,6 +417,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     alignment = config.get("alignment", False)
     offline_gpa = config.get("offline_gpa", False)
     is_butterfly = alignment == "butterfly"
+    if gpa_only and (alignment is not True or not config.get("gpa_cache_dir")):
+        raise ValueError("GPA-only requires block/full GPA and a GPA cache directory")
     if offline_gpa and (alignment is not True or config["cases"] != ["E"]):
         raise ValueError("offline GPA requires block/full GPA and Case E only")
     if alignment and config["cases"] != ["E"]:
@@ -500,7 +503,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             factor["E"][rank]["projections"][key] = {}
         for group_id, members in enumerate(groups):
             started = time.perf_counter()
-            entries = [calibration["experts"].get(i, {}).get(key) for i in members]
+            entries = ([] if gpa_only else
+                       [calibration["experts"].get(i, {}).get(key) for i in members])
             w = [weights[i].float() for i in members]
             members_sign = [signs[i] for i in members]
             rotation = [None] * len(members)
@@ -515,7 +519,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 alignment_started = stage_start()
                 align_wall = time.perf_counter()
                 diagnostics_started = stage_start()
-                align_metrics.update(similarity_metrics(w, members_sign, "before"))
+                if not gpa_only:
+                    align_metrics.update(similarity_metrics(w, members_sign, "before"))
                 stage_end("alignment_diagnostics_seconds", diagnostics_started)
                 if is_butterfly:
                     angles, fit_metrics, history = fit_joint_butterfly(
@@ -595,6 +600,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                          for q in cached_gpa["rotation"]]
                         fit_metrics = {**cached_gpa["metrics"], "gpa_cache_hit": True}
                     stage_end("gpa_fitting_seconds", gpa_started)
+                if gpa_only:
+                    if progress is not None:
+                        progress(layer, key, group_id, len(groups))
+                    continue
                 align_metrics.update(fit_metrics)
                 diagnostics_started = stage_start()
                 original_w = w

@@ -8,7 +8,7 @@ from rescode.qjl.gpa_solvers import choose_svd_driver, polar_factor
 from rescode.qjl.activation_bundle_model import make_groups, packed_affinity
 from rescode.qjl.residual_bundle_model import hamming_agreement
 from rescode.qjl.activation_bundle_model import analyze_offline_spectra, compress_layer
-from test_activation_bundle import TinyModel, calibration, config
+from test_activation_bundle import TinyModel, calibration, config, runner
 
 
 def test_qr_reduced_matches_legacy_objective_and_orthogonality():
@@ -102,6 +102,74 @@ def test_gpa_intermediate_cache_resume_matches_fresh(tmp_path):
             for factor in ("u", "v"):
                 torch.testing.assert_close(first[1]["E"][3]["projections"][key][expert][factor],
                                            second[1]["E"][3]["projections"][key][expert][factor])
+
+
+def test_gpa_only_cache_is_reused_by_case_e_compression(tmp_path, monkeypatch):
+    import rescode.qjl.activation_bundle_model as bundle_module
+
+    model_path = tmp_path / "model"
+    model_path.mkdir()
+    cache_dir = tmp_path / "calibration"
+    cache_dir.mkdir()
+    gpa_dir = tmp_path / "gpa"
+    calibration_text = tmp_path / "calibration.jsonl"
+    heldout_text = tmp_path / "heldout.jsonl"
+    calibration_text.write_text('{"text":"calibration"}\n')
+    heldout_text.write_text('{"text":"heldout"}\n')
+    cli = [
+        "--mode", "compress", "--gpa-only", "--model-path", str(model_path),
+        "--output-dir", str(tmp_path / "output"), "--cache-dir", str(cache_dir),
+        "--calibration-jsonl", str(calibration_text),
+        "--heldout-jsonl", str(heldout_text), "--gpa-cache-dir", str(gpa_dir),
+        "--layers", "0", "--cases", "E", "--rank", "3", "--group-size", "2",
+        "--alignment", "True", "--alignment-block-size", "8",
+        "--diagnostics", "minimal", "--backend", "reference"]
+    args = runner.arguments(cli)
+    runner.atomic_json(cache_dir / "calibration_manifest.json",
+                       runner._cache_source(args, [0]))
+    torch.manual_seed(29)
+    with monkeypatch.context() as guard:
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError("compression work reached during GPA-only")
+        for name in ("rotate_covariance", "svd_factors", "refine_group", "vote"):
+            guard.setattr(bundle_module, name, forbidden)
+        guard.setattr(runner, "load_model", lambda *_args: (TinyModel(), None))
+        runner.main(cli)
+
+    gpa_files = sorted(gpa_dir.glob("*.pt"))
+    assert len(gpa_files) == 9  # 3 projections x 3 groups
+    assert not list(gpa_dir.glob("*_refined.pt"))
+    assert not args.checkpoint_dir.exists()
+    assert not args.output_dir.exists()
+    for path in gpa_files:
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        assert len(payload["fingerprint"]) == 64
+        assert payload["rotation"][0] is None
+        assert payload["rotation"][1].dtype == torch.float32
+    previous = {path.name: path.stat().st_mtime_ns for path in gpa_files}
+
+    torch.manual_seed(29)
+    options = runner._config(args, [0])
+    with monkeypatch.context() as guard:
+        guard.setattr(bundle_module, "block_gpa", forbidden)
+        result = compress_layer(TinyModel().model.layers[0].mlp, 0, calibration(),
+                                options, {}, calibration())
+    assert all(row["gpa_cache_hit"] for row in result[3])
+    assert previous == {path.name: path.stat().st_mtime_ns for path in gpa_files}
+
+
+def test_gpa_only_cli_requires_alignment_and_cache(tmp_path):
+    common = ["--mode", "compress", "--gpa-only"]
+    with pytest.raises(SystemExit):
+        runner.arguments(common)
+    with pytest.raises(SystemExit):
+        runner.arguments(common + ["--alignment", "True"])
+    with pytest.raises(SystemExit):
+        runner.arguments(["--mode", "sweep", "--gpa-only", "--alignment", "True",
+                          "--gpa-cache-dir", str(tmp_path)])
+    args = runner.arguments(common + ["--alignment", "True",
+                                      "--gpa-cache-dir", str(tmp_path)])
+    assert args.gpa_only
 
 
 @pytest.mark.parametrize("driver,backend", [("gesvdj", "svd"), ("gesvd", "qdwh")])

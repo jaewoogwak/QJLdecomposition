@@ -88,6 +88,8 @@ def arguments(argv=None):
     p.add_argument("--gpa-svd-driver", choices=("auto", "gesvdj", "gesvd"), default="gesvdj")
     p.add_argument("--gpa-polar-backend", choices=("svd", "qdwh"), default="svd")
     p.add_argument("--gpa-cache-dir", type=Path)
+    p.add_argument("--gpa-only", action="store_true",
+                   help="fit and cache FP32 GPA rotations without compression or evaluation")
     p.add_argument("--spectrum-analysis", choices=("none", "sampled", "full"))
     p.add_argument("--spectrum-layers", default="0,12,23")
     p.add_argument("--butterfly_depth", "--butterfly-depth", type=int, default=1)
@@ -122,6 +124,10 @@ def arguments(argv=None):
     args.alignment = {"false": False, "true": True,
                       "butterfly": "butterfly"}[args.alignment]
     args.offline_gpa = args.offline_gpa == "true"
+    if args.gpa_only and args.mode != "compress":
+        p.error("--gpa-only requires --mode compress")
+    if args.gpa_only and (args.alignment is not True or args.gpa_cache_dir is None):
+        p.error("--gpa-only requires --alignment True and --gpa-cache-dir")
     try:
         args.spectrum_layers = sorted(set(int(x) for x in args.spectrum_layers.split(",") if x))
     except ValueError:
@@ -149,7 +155,8 @@ def arguments(argv=None):
                     for value in args.study_methods)):
             p.error("--study-methods must list distinct legacy-adam,adam,coordinate values")
     args.cases = [x.strip() for x in args.cases.split(",") if x.strip()]
-    if args.offline_gpa and args.mode in ("compress", "sweep") and args.cases != ["E"]:
+    if (args.offline_gpa and args.mode in ("compress", "sweep") and
+            args.cases != ["E"] and not args.gpa_only):
         p.error("--offline-gpa True requires --cases E")
     if len(set(args.cases)) != len(args.cases) or any(x not in ("original",) + CASES for x in args.cases):
         p.error("--cases must list distinct original,A,B,C,D,E values")
@@ -161,7 +168,8 @@ def arguments(argv=None):
                 args.butterfly_patience < 1 or args.butterfly_improvement_tol < 0 or
                 args.butterfly_max_sweeps < 1 or args.butterfly_sweep_tol < 0):
             p.error("butterfly requires depth 1 or 2, positive steps and learning rate")
-        if args.mode in ("compress", "sweep") and [c for c in args.cases if c != "original"] != ["E"]:
+        if (args.mode in ("compress", "sweep") and not args.gpa_only and
+                [c for c in args.cases if c != "original"] != ["E"]):
             p.error("alignment is implemented for Case E; pass --cases E")
         if args.mode == "eval" and args.case not in ("E", "original"):
             p.error("alignment evaluation supports Case E only")
@@ -854,6 +862,37 @@ def _layer_paths(root, layer, config):
     return [root / name for name in names]
 
 
+@torch.no_grad()
+def cache_gpa(args, model, layers):
+    """Populate the standard FP32 GPA cache without writing a checkpoint."""
+    source = args.cache_dir / "calibration_manifest.json"
+    if not source.is_file():
+        raise FileNotFoundError(f"calibration manifest required for reusable GPA cache: {source}")
+    cache_complete(args, layers)  # Validate source identity; covariance shards are not read.
+    config = _config(args, layers)
+    config["cases"] = ["E"]
+    banks = {}
+    count = sum(3 * len(model.model.layers[layer].mlp.experts) // config["group_size"]
+                for layer in layers)
+    bar = tqdm(total=count, desc="[gpa-only]", unit="group", dynamic_ncols=True,
+               disable=not sys.stderr.isatty())
+
+    def progress(layer, projection, group_id, group_count):
+        if group_id >= 0:
+            bar.set_description_str(f"[gpa-only] layer {layer} {projection}", refresh=False)
+            bar.update(1)
+
+    try:
+        for layer in layers:
+            block = model.model.layers[layer].mlp
+            compress_layer(block, layer, None, config, banks,
+                           progress=progress, gpa_only=True)
+            block.experts = nn.ModuleList(nn.Identity() for _ in block.experts)
+    finally:
+        bar.close()
+    print(f"[gpa-only] cached {count} groups in {args.gpa_cache_dir}", flush=True)
+
+
 def compress(args, model, layers):
     if not cache_complete(args, layers):
         raise FileNotFoundError("compatible calibration and held-out covariance shards are required")
@@ -1441,7 +1480,8 @@ def report(args):
 def main(argv=None):
     args = arguments(argv)
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    if not args.gpa_only:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
     if args.mode == "report":
         manifest = args.checkpoint_dir / "manifest.json"
         if manifest.exists():
@@ -1579,7 +1619,7 @@ def main(argv=None):
             print(f"[eval] compatible result reused: {eval_result_path(args, args.case, rank)}",
                   flush=True)
             return
-    if args.mode == "compress":
+    if args.mode == "compress" and not args.gpa_only:
         if not cache_complete(args, select(args.layers, 24)):
             raise FileNotFoundError("compatible calibration and held-out covariance shards are required")
     model, tokenizer = load_model(args.model_path, args.gpu_memory_fraction)
@@ -1591,7 +1631,9 @@ def main(argv=None):
     if args.mode == "alignment-compare":
         alignment_compare(args, model, layers)
         return
-    if args.mode == "calibrate":
+    if args.gpa_only:
+        cache_gpa(args, model, layers)
+    elif args.mode == "calibrate":
         calibrate(args, model, tokenizer, layers)
     elif args.mode == "compress":
         compress(args, model, layers)
