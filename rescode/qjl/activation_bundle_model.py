@@ -417,6 +417,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     alignment = config.get("alignment", False)
     offline_gpa = config.get("offline_gpa", False)
     is_butterfly = alignment == "butterfly"
+    base_only_fast = (only_e and ranks == [0] and config["refine_sweeps"] == 0 and
+                      alignment is True and not offline_gpa and not full_diagnostics and
+                      spectrum_mode == "none")
     if gpa_only and (alignment is not True or not config.get("gpa_cache_dir")):
         raise ValueError("GPA-only requires block/full GPA and a GPA cache directory")
     if offline_gpa and (alignment is not True or config["cases"] != ["E"]):
@@ -686,10 +689,11 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     c_i = rotate_covariance(c_i, rotation[local])
                     stage_end("covariance_transformation_seconds", transform_started)
                     cg_i = c_i @ g32
-                    eig_started = stage_start()
-                    roots_i = (regularized_roots(c_i, config["ridge"])
-                               if "D" in config["cases"] or "E" in config["cases"] else None)
-                    stage_end("covariance_eigendecomposition_seconds", eig_started)
+                    roots_i = None
+                    if not base_only_fast and ("D" in config["cases"] or "E" in config["cases"]):
+                        eig_started = stage_start()
+                        roots_i = regularized_roots(c_i, config["ridge"])
+                        stage_end("covariance_eigendecomposition_seconds", eig_started)
                     item = {"covariance": c_i, "cg": cg_i,
                             "projected_energy": (cg_i * g32).sum(0),
                             "roots": roots_i}
@@ -755,6 +759,76 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     e_base = [si[:, None] * e_unscaled for si in e_scales]
                     e_residual = [wi - bi for wi, bi in zip(w, e_base)]
             stage_end("base_voting_and_scale_seconds", base_started)
+            if base_only_fast:
+                # Rank zero stores the same Case E code and scales as the old
+                # no-refinement path. Empty factors preserve the shard format;
+                # no residual factor is fitted or used at inference.
+                parts_e[0]["sketches"][group_id] = pack_signs(aware).cpu()
+                pair_agreement = (sum(float((members_sign[i] == members_sign[j]).float().mean())
+                                      for i in range(len(members)) for j in range(i + 1, len(members))) /
+                                  (len(members) * (len(members) - 1) / 2))
+                for local, expert_id in enumerate(members):
+                    final_base = e_base[local]
+                    residual_i = e_residual[local]
+                    base_loss = base_losses["B"][local]
+                    parts_e[0]["scales"][expert_id] = e_scales[local].cpu()
+                    factor["E"][0]["projections"][key][expert_id] = {
+                        "u": torch.empty((rows, 0), dtype=torch.bfloat16),
+                        "v": torch.empty((0, cols), dtype=torch.bfloat16)}
+                    original_error = original_w[local] - rotate_rows(
+                        final_base, rotation[local], inverse=True)
+                    original_error_fro = original_error.norm()
+                    original_denominator = original_w[local].norm().clamp_min(1e-30)
+                    relative_weight = float(residual_i.norm() / w[local].norm().clamp_min(1e-30))
+                    bit_preservation = float((members_sign[local] == aware).float().mean())
+                    original_cal_energy = (original_error @ original_c[local] * original_error).sum().clamp_min(0)
+                    original_cal_loss = float(original_cal_energy /
+                                              activation_denominator(original_w[local], original_c[local]))
+                    extra = {
+                        "weight_error_fro": float(original_error_fro),
+                        "activation_error_fro": math.sqrt(float(original_cal_energy)),
+                        "base_weight_error_fro": float(original_error_fro),
+                        "weight_relative_error_original": float(
+                            original_error_fro / original_denominator),
+                        "calibration_relative_l2_error_original": math.sqrt(original_cal_loss),
+                        "bit_preservation_before_refinement": bit_preservation,
+                        "bit_preservation_after_refinement": bit_preservation}
+                    if original_held_c[local] is not None:
+                        held_energy = (original_error @ original_held_c[local] * original_error).sum().clamp_min(0)
+                        extra["heldout_relative_l2_error_original"] = math.sqrt(float(
+                            held_energy / activation_denominator(original_w[local],
+                                                                  original_held_c[local])))
+                    records.append({"layer": layer, "projection": key, "expert": expert_id,
+                                    "group": group_id, "case": "E", "rank": 0,
+                                    "pre_bundle_bit_agreement": pair_agreement,
+                                    "bit_preservation": extra["bit_preservation_before_refinement"],
+                                    "svd_energy": 0., "base_weight_relative_error": relative_weight,
+                                    "residual_weight_ratio": relative_weight,
+                                    "base_activation_loss": base_loss,
+                                    "residual_activation_ratio": math.sqrt(base_loss),
+                                    "theoretical_tail_error": 1., "spectrum_file": None,
+                                    "spectrum_source_energy": None,
+                                    "spectrum_is_estimate": config["svd_method"] == "randomized",
+                                    "activation_loss": base_loss,
+                                    "heldout_activation_loss": (cached_activation_loss(
+                                        w[local], final_base, held_c[local], held_denominators[local])
+                                        if held_c[local] is not None else None),
+                                    "weight_relative_error": relative_weight,
+                                    "pre_refine_loss": base_loss, "post_refine_loss": base_loss,
+                                    "refine_rollback": False, "accepted_flip_ratio": 0.,
+                                    "refinement_wall_seconds": 0., "accepted_flips": 0,
+                                    "candidate_flips": 0, "loss_before": None,
+                                    "loss_after": None, **extra})
+                    parts_e[0]["group_id"][expert_id] = group_id
+                group_seconds = time.perf_counter() - started
+                for row in records:
+                    if row["layer"] == layer and row["projection"] == key and row["group"] == group_id:
+                        row["group_compression_seconds"] = group_seconds
+                        row.update(align_metrics)
+                        row.update(individual_alignment[members.index(row["expert"])])
+                if progress is not None:
+                    progress(layer, key, group_id, len(groups))
+                continue
             f = {case: [] for case in ("C", "D")}
             d_singular = {}
             source_energies = {}
@@ -1177,7 +1251,8 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
                     raise ValueError("missing or unexpected alignment rotation")
             if factor_state is not None:
                 pair = factor_state["projections"][key][expert_id]
-                corrections[key] = LowRankCorrection(pair["u"].to(device), pair["v"].to(device))
+                if pair["u"].shape[1] and pair["v"].shape[0]:
+                    corrections[key] = LowRankCorrection(pair["u"].to(device), pair["v"].to(device))
         experts.append(AlignedBundledBaseExpert(bases, corrections, backend, rotations)
                        if rotations else BundledBaseExpert(bases, corrections, backend))
     router = block.gate

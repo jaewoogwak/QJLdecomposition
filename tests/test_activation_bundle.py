@@ -18,6 +18,7 @@ from rescode.qjl.activation_bundle_model import (
 from rescode.qjl.base_bundle_analysis import optimized_scale
 from rescode.qjl.codebook_model import bank_for
 from rescode.qjl.core import pack_signs, unpack_signs
+from rescode.qjl.activation_alignment import rotate_rows
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/QJL"))
 import run_activation_bundle as runner
@@ -245,6 +246,172 @@ def test_multi_rank_reuses_group_map_and_base():
     install_layer(zero_model.model.layers[0].mlp, refined[0], factors["E"][0],
                   cfg, {}, "reference")
     assert torch.isfinite(zero_model.model.layers[0].mlp(torch.randn(2, 8).bfloat16())[0]).all()
+
+
+def test_rank_zero_base_only_matches_previous_path_and_skips_residual_work(monkeypatch, tmp_path):
+    import rescode.qjl.activation_bundle_model as bundle
+
+    torch.manual_seed(29)
+    model = TinyModel()
+    options = config(("E",))
+    options.update(rank=0, ranks=[0], refine_sweeps=0, alignment=True,
+                   alignment_block_size=8, offline_gpa=False,
+                   diagnostics="minimal", spectrum_analysis="none")
+    cal = calibration()
+    previous_options = dict(options, spectrum_analysis="sampled", spectrum_layers=[])
+    _, old_factors, old_refined, old_records, _ = compress_layer(
+        model.model.layers[0].mlp, 0, cal, previous_options, {}, cal)
+
+    scale_calls = []
+    original_scale = bundle.optimized_scale
+    with monkeypatch.context() as patch:
+        for name in ("regularized_roots", "svd_factors", "refine_group",
+                     "refinement_geometry"):
+            patch.setattr(bundle, name, lambda *_a, **_kw: pytest.fail(
+                "rank-zero base-only path entered residual work"))
+        def counted_scale(*args):
+            scale_calls.append(1)
+            return original_scale(*args)
+        patch.setattr(bundle, "optimized_scale", counted_scale)
+        _, factors, refined, records, _ = compress_layer(
+            model.model.layers[0].mlp, 0, cal, options, {}, cal)
+    assert len(scale_calls) == 6 * 3  # one activation-aware scale per expert/projection
+
+    for key in ("gate", "up", "down"):
+        actual, expected = (refined[0]["projections"][key],
+                            old_refined[0]["projections"][key])
+        assert actual["groups"] == expected["groups"]
+        assert actual["group_id"] == expected["group_id"]
+        for group in actual["sketches"]:
+            torch.testing.assert_close(actual["sketches"][group], expected["sketches"][group])
+        for expert in actual["scales"]:
+            torch.testing.assert_close(actual["scales"][expert], expected["scales"][expert],
+                                       atol=1e-5, rtol=1e-5)
+        for expert in actual["rotations"]:
+            torch.testing.assert_close(actual["rotations"][expert], expected["rotations"][expert])
+        cols = actual["shape"][1]
+        projection = bank_for({}, cols, options["qjl_d_factor"],
+                              options["projection_seed"]).get(cols, torch.device("cpu"))
+        for expert in actual["scales"]:
+            def effective(part):
+                bits = unpack_signs(part["sketches"][part["group_id"][expert]],
+                                    part["d"])
+                aligned = (part["scales"][expert][:, None] *
+                           unscaled_base(bits, projection, qjl_correction=False))
+                return rotate_rows(aligned, part["rotations"].get(expert), inverse=True)
+            torch.testing.assert_close(effective(actual), effective(expected),
+                                       atol=1e-5, rtol=1e-5)
+        assert all(pair["u"].numel() == pair["v"].numel() == 0
+                   for pair in factors["E"][0]["projections"][key].values())
+        assert all(pair["u"].numel() == pair["v"].numel() == 0
+                   for pair in old_factors["E"][0]["projections"][key].values())
+    for actual, expected in zip(records, old_records):
+        assert {"matrix_cosine_before", "matrix_cosine_after", "row_cosine_before",
+                "row_cosine_after", "pairwise_bit_agreement_before",
+                "pairwise_bit_agreement_after", "bit_preservation",
+                "base_activation_loss", "calibration_relative_l2_error_original",
+                "heldout_relative_l2_error_original", "group_compression_seconds"} <= actual.keys()
+        for metric in ("base_activation_loss", "activation_loss", "heldout_activation_loss",
+                       "weight_relative_error", "calibration_relative_l2_error_original",
+                       "heldout_relative_l2_error_original"):
+            assert actual[metric] == pytest.approx(expected[metric], abs=2e-4)
+        assert actual["spectrum_source_energy"] is None
+
+    def installed(base_state, factor_state):
+        copy_model = copy.deepcopy(model)
+        block = copy_model.model.layers[0].mlp
+        install_layer(block, base_state, factor_state, options, {}, "reference")
+        assert all(len(expert.corrections) == 0 for expert in block._compact_experts)
+        return block
+
+    old_block = installed(old_refined[0], old_factors["E"][0])
+    new_block = installed(refined[0], factors["E"][0])
+    x = torch.randn(5, 8).bfloat16()
+    torch.testing.assert_close(new_block(x)[0], old_block(x)[0])
+
+    root = tmp_path / "checkpoint"
+    root.mkdir()
+    (root / "manifest.json").write_text(json.dumps(options))
+    torch.save(refined[0], root / "base_E_r0_layer_0.pt")
+    torch.save(factors["E"][0], root / "factor_E_r0_layer_0.pt")
+    reloaded = copy.deepcopy(model)
+    load_checkpoint(reloaded, root, "E", "reference", 0)
+    assert all(len(expert.corrections) == 0 for expert in
+               reloaded.model.layers[0].mlp._compact_experts)
+    torch.testing.assert_close(reloaded.model.layers[0].mlp(x)[0], new_block(x)[0])
+    sizes = checkpoint_sizes(root, options, "E", 0)
+    assert sizes["lowrank_residual_bytes"] == 0
+    assert sizes["alignment_bytes"] > 0 and sizes["effective_bpw"] > 0
+    runner.save_csv(root / "per_expert_layer_0.csv", records)
+    report_dir = tmp_path / "report"
+    report_args = runner.arguments([
+        "--mode", "report", "--output-dir", str(report_dir),
+        "--checkpoint-dir", str(root), "--cache-dir", str(tmp_path / "cache"),
+        "--layers", "0", "--cases", "E", "--rank", "0",
+        "--alignment", "True", "--alignment-block-size", "8"])
+    runner.report(report_args)
+    summary = json.loads((report_dir / "analysis_summary.json").read_text())
+    assert summary[0]["mean_base_activation_loss"] >= 0
+    assert "no residual correction" in (report_dir / "REPORT.md").read_text()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton requires CUDA")
+def test_rank_zero_reference_triton_forward_parity():
+    torch.manual_seed(83)
+    source = TinyModel()
+    options = config(("E",))
+    options.update(rank=0, ranks=[0], refine_sweeps=0, alignment=True,
+                   alignment_block_size=8, offline_gpa=False,
+                   diagnostics="minimal", spectrum_analysis="none")
+    _, factors, refined, _, _ = compress_layer(source.model.layers[0].mlp,
+                                                0, calibration(), options, {})
+    reference = copy.deepcopy(source).cuda()
+    accelerated = copy.deepcopy(source).cuda()
+    install_layer(reference.model.layers[0].mlp, refined[0], factors["E"][0],
+                  options, {}, "reference")
+    install_layer(accelerated.model.layers[0].mlp, refined[0], factors["E"][0],
+                  options, {}, "triton")
+    assert all(len(expert.corrections) == 0 for expert in
+               accelerated.model.layers[0].mlp._compact_experts)
+    x = torch.randn(9, 8, device="cuda", dtype=torch.bfloat16)
+    expected = reference.model.layers[0].mlp(x)[0]
+    actual = accelerated.model.layers[0].mlp(x)[0]
+    torch.testing.assert_close(actual.float(), expected.float(), atol=.08, rtol=.08)
+
+
+def test_rank_zero_gpa_cache_and_resume(tmp_path, monkeypatch):
+    output = tmp_path / "result"
+    cache = tmp_path / "calibration"
+    cache.mkdir()
+    cal = calibration()
+    torch.save(cal, cache / "calibration_layer_0.pt")
+    torch.save(cal, cache / "heldout_layer_0.pt")
+    calibration_jsonl = tmp_path / "calibration.jsonl"
+    heldout_jsonl = tmp_path / "heldout.jsonl"
+    calibration_jsonl.write_text('{"text":"calibration"}\n')
+    heldout_jsonl.write_text('{"text":"heldout"}\n')
+    common = ["--model-path", str(tmp_path / "model"),
+              "--output-dir", str(output), "--cache-dir", str(cache),
+              "--gpa-cache-dir", str(tmp_path / "gpa"),
+              "--calibration-jsonl", str(calibration_jsonl),
+              "--heldout-jsonl", str(heldout_jsonl),
+              "--layers", "0", "--group-size", "2", "--cases", "E",
+              "--rank", "0", "--refine-sweeps", "0", "--alignment", "True",
+              "--alignment-block-size", "8", "--diagnostics", "minimal",
+              "--backend", "reference"]
+    args = runner.arguments(["--mode", "compress", *common])
+    runner.atomic_json(cache / "calibration_manifest.json", runner._cache_source(args, [0]))
+    torch.manual_seed(97)
+    runner.compress(args, TinyModel(), [0])
+    assert len(list((tmp_path / "gpa").glob("*.pt"))) == 9
+    assert (args.checkpoint_dir / "factor_E_r0_layer_0.pt").is_file()
+    assert checkpoint_sizes(args.checkpoint_dir, json.loads(
+        (args.checkpoint_dir / "manifest.json").read_text()), "E", 0)[
+            "lowrank_residual_bytes"] == 0
+    resumed = runner.arguments(["--mode", "compress", *common, "--resume"])
+    monkeypatch.setattr(runner, "compress_layer", lambda *_a, **_kw:
+                        pytest.fail("resume recompressed an existing rank-zero layer"))
+    runner.compress(resumed, TinyModel(), [0])
 
 
 def test_all_group_sizes_store_one_sketch_per_group():

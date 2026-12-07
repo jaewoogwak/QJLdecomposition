@@ -1459,7 +1459,9 @@ def report(args):
     else:
         lines += ["Evaluation has not been run."]
     if config and config.get("cases") == ["E"]:
-        components = ("and original-space low-rank factors (no rotations)"
+        components = ("alignment rotations (no residual correction)"
+                      if config.get("ranks") == [0] and not config.get("offline_gpa") else
+                      "and original-space low-rank factors (no rotations)"
                       if config.get("offline_gpa") else
                       "alignment rotations, and low-rank factors")
         lines += ["", "Case E stores refined shared packed sketches, expert scales, "
