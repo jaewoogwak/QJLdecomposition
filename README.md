@@ -473,6 +473,64 @@ Further details are in [ALIGNMENT_EXPERIMENT.md](scripts/QJL/ALIGNMENT_EXPERIMEN
 Validation command: `.venv/bin/python -m pytest -q
 tests/test_activation_alignment.py tests/test_activation_bundle.py`.
 
+### Offline-only GPA for Case E
+
+`--offline-gpa True` requires `--alignment True --cases E` and defaults to
+`False`. Grouping, row-normalized GPA, Gaussian projection, activation-aware
+voting, scaling, bit refinement, and rollback use the same aligned-space Case E
+path. Once the final sketch and row scales are fixed, this option recomputes
+the residual as `W - S` and runs its SVD with the original calibration
+covariance. It does not re-optimize the final sketch or scales in original
+space. The checkpoint contains packed shared sketches, row scales, and BF16
+low-rank factors, with no Q tensors. At inference, `BundledBaseExpert` uses
+the original input directly and shares Gate/Up Gaussian projection and the
+Triton fused Gate/Up kernel.
+
+The per-expert CSV and summary JSONs record original-space reconstruction
+metrics, absolute weight and activation errors, similarity and bit metrics,
+and ordinary and activation-aware spectra for the aligned residual,
+`W(I-Q)` rotation correction, and original-space residual. Energy retention
+is recorded at ranks 32, 64, 128, 256, 512, and 1024, with minimum rank for
+80%, 90%, and 95% energy. Spectrum NPZ files and comparison plots are written
+even with `--diagnostics minimal`. Storage and GPU resident byte reports count
+zero alignment bytes for this option. Use separate output directories for No
+GPA, standard GPA, and Offline-only GPA when comparing all three methods.
+
+```bash
+python scripts/QJL/run_activation_bundle.py \
+    --mode sweep --cases E --group-size 3 --pairing similarity \
+    --qjl-d-factor 2 --rank 256 --svd-method exact \
+    --alignment True --alignment-block-size 2048 --offline-gpa True \
+    --diagnostics minimal --backend triton \
+    --task arc_easy,arc_challenge --eval-batch-size 16 \
+    --output-dir results/activation_bundle/casee_full_gpa_offline_r256 \
+    --resume
+```
+
+Set `--model-path` and `--cache-dir` when the model snapshot and compatible
+calibration cache are outside their defaults. The cache is verified against
+the model, text sources, and selected layers before reuse. Add `--skip-eval`
+to run compression and reporting while leaving ARC evaluation for later.
+
+After all three runs finish, compare their overall and Gate/Up/Down metrics
+with a new report directory:
+
+```bash
+python scripts/QJL/compare_offline_gpa.py \
+    --no-gpa results/activation_bundle/casee_no_gpa_r256 \
+    --gpa results/activation_bundle/casee_full_gpa_r256 \
+    --offline-gpa results/activation_bundle/casee_full_gpa_offline_r256 \
+    --output-dir results/activation_bundle/casee_gpa_comparison
+```
+
+The comparison checks matching model, calibration sources, ranks, seeds, and
+compression settings, then verifies that standard GPA and Offline-only GPA
+checkpoints have identical final sketches and scales. It writes CSV and JSON
+reports; task metrics appear when evaluations are available. Use
+`--diagnostics full` for the No GPA and standard GPA baseline runs when their
+full ordinary spectra are needed; Offline-only GPA writes its required
+spectra with `minimal` diagnostics.
+
 `scripts/QJL/run_activation_bundle.py` implements five cases using one
 calibration cache and one group map per layer/projection. A is seeded majority
 voting. B uses the covariance-projected energy and original weight row norm in

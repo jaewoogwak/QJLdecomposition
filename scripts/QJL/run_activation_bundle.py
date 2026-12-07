@@ -80,6 +80,9 @@ def arguments(argv=None):
     p.add_argument("--alignment", nargs="?", const="true", default="false",
                    type=str.lower, choices=("true", "false", "butterfly"))
     p.add_argument("--alignment_block_size", "--alignment-block-size", type=int, default=128)
+    p.add_argument("--offline-gpa", nargs="?", const="true", default="false",
+                   type=str.lower, choices=("true", "false"),
+                   help="use GPA for Case E sketch fitting only; store original-space residuals")
     p.add_argument("--butterfly_depth", "--butterfly-depth", type=int, default=1)
     p.add_argument("--butterfly_steps", "--butterfly-steps", type=int, default=700)
     p.add_argument("--butterfly_lr", "--butterfly-lr", type=float, default=.01)
@@ -111,6 +114,9 @@ def arguments(argv=None):
     args = p.parse_args(argv)
     args.alignment = {"false": False, "true": True,
                       "butterfly": "butterfly"}[args.alignment]
+    args.offline_gpa = args.offline_gpa == "true"
+    if args.offline_gpa and args.alignment is not True:
+        p.error("--offline-gpa True requires --alignment True")
     if args.mode in ("alignment-study", "alignment-compare"):
         args.alignment = "butterfly"
         try:
@@ -130,6 +136,8 @@ def arguments(argv=None):
                     for value in args.study_methods)):
             p.error("--study-methods must list distinct legacy-adam,adam,coordinate values")
     args.cases = [x.strip() for x in args.cases.split(",") if x.strip()]
+    if args.offline_gpa and args.mode in ("compress", "sweep") and args.cases != ["E"]:
+        p.error("--offline-gpa True requires --cases E")
     if len(set(args.cases)) != len(args.cases) or any(x not in ("original",) + CASES for x in args.cases):
         p.error("--cases must list distinct original,A,B,C,D,E values")
     if args.alignment:
@@ -405,6 +413,7 @@ def _config(args, layers):
             "row_chunk": args.row_chunk, "cases": [c for c in args.cases if c != "original"],
             **({"case_e_scale_convention": CASE_E_SCALE_CONVENTION}
                if "E" in args.cases else {}),
+            **({"offline_gpa": True} if args.offline_gpa else {}),
             **({"diagnostics": "minimal"} if args.diagnostics == "minimal" else {}),
             **({"alignment": True, "alignment_block_size": args.alignment_block_size,
                 "alignment_dtype": "bfloat16", "alignment_max_iterations": 20,
@@ -809,7 +818,7 @@ def _layer_paths(root, layer, config):
               for case in ("C", "D", "E") if case in config["cases"]
               for rank in config["ranks"]]
     names.append(f"per_expert_layer_{layer}.csv")
-    if config.get("diagnostics", "full") == "full":
+    if config.get("diagnostics", "full") == "full" or config.get("offline_gpa"):
         names.append(f"spectrum_layer_{layer}.npz")
     names.append(f"compression_layer_{layer}.json")
     if config.get("alignment") == "butterfly":
@@ -847,6 +856,9 @@ def compress(args, model, layers):
     for layer in layers:
         paths = _layer_paths(root, layer, config)
         if args.resume and all(path.exists() for path in paths):
+            if config.get("offline_gpa"):
+                for rank in config["ranks"]:
+                    checkpoint_sizes(root, {**config, "layers": [layer]}, "E", rank)
             bar.set_description_str(f"[compress] layer {layer}: resumed", refresh=False)
             bar.update(3 * len(model.model.layers[layer].mlp.experts) // config["group_size"] + 1)
             block = model.model.layers[layer].mlp
@@ -894,7 +906,7 @@ def compress(args, model, layers):
         fields = list(dict.fromkeys(key for row in records for key in row))
         save_csv(root / f"per_expert_layer_{layer}.csv",
                  [{key: row.get(key) for key in fields} for row in records])
-        if config.get("diagnostics", "full") == "full":
+        if config.get("diagnostics", "full") == "full" or config.get("offline_gpa"):
             np.savez_compressed(root / f"spectrum_layer_{layer}.npz", **spectra)
         if alignment_history is not None:
             atomic_json(root / f"alignment_history_layer_{layer}.json", alignment_history)
@@ -961,6 +973,8 @@ def evaluation_signature(args, case, rank):
             "checkpoint_dir": (str(args.checkpoint_dir) if case != "original" else None),
             "checkpoint_manifest_sha256": (_sha256(manifest) if case != "original" and
                                             manifest.exists() else None)}
+    if args.offline_gpa and case != "original":
+        signature["offline_gpa"] = True
     if args.alignment == "butterfly" and case != "original":
         signature.update({"alignment": "butterfly", "butterfly_depth": args.butterfly_depth,
                           "butterfly_steps": args.butterfly_steps,
@@ -1060,6 +1074,65 @@ def evaluate(args, model, tokenizer, layers):
     print(f"[eval] saved {case_dir / 'eval_metrics.json'}", flush=True)
 
 
+def offline_spectrum_plots(rows, checkpoint_dir, layers, rank, plot_dir):
+    """Compare the three residual geometries, overall and per projection."""
+    labels = ("aligned_residual", "rotation_correction", "original_residual")
+    buckets = {}
+    by_layer = {}
+    for row in rows:
+        if row.get("case") == "E" and int(row["rank"]) == rank:
+            by_layer.setdefault(int(row["layer"]), []).append(row)
+    for layer in layers:
+        path = checkpoint_dir / f"spectrum_layer_{layer}.npz"
+        if not path.is_file():
+            continue
+        with np.load(path) as spectra:
+            for row in by_layer.get(layer, ()):
+                projection, expert = row["projection"], int(row["expert"])
+                for label in labels:
+                    for kind in ("ordinary", "activation"):
+                        name = f"{projection}_{expert}_{label}_{kind}_r{rank}"
+                        if name not in spectra:
+                            continue
+                        values = spectra[name].astype(np.float64)
+                        source = float(row[f"{label}_{kind}_source_energy"])
+                        for group in ("all", projection):
+                            buckets.setdefault((group, kind, label), []).append(
+                                (values, source))
+    if not buckets:
+        return
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plot_dir.mkdir(exist_ok=True)
+    for group in ("all", *KEYS):
+        for kind in ("ordinary", "activation"):
+            for cumulative in (False, True):
+                fig, ax = plt.subplots(figsize=(8, 5))
+                for label in labels:
+                    arrays = buckets.get((group, kind, label), ())
+                    if not arrays:
+                        continue
+                    size = min(len(values) for values, _ in arrays)
+                    if cumulative:
+                        curve = np.mean(np.stack([
+                            np.cumsum(values[:size] ** 2) / max(source, 1e-30)
+                            for values, source in arrays]), axis=0)
+                    else:
+                        curve = np.mean(np.stack([values[:size] for values, _ in arrays]), axis=0)
+                    ax.plot(np.arange(1, size + 1), curve, label=label.replace("_", " "))
+                if not cumulative:
+                    ax.set_yscale("log")
+                ax.set(xlabel="Rank", ylabel=("Cumulative energy retention" if cumulative
+                                              else "Singular value"),
+                       title=f"Offline GPA residuals: {group} ({kind})")
+                ax.legend()
+                fig.tight_layout()
+                suffix = "cumulative_energy" if cumulative else "spectrum"
+                fig.savefig(plot_dir / f"offline_residual_{group}_{kind}_{suffix}.png", dpi=160)
+                plt.close(fig)
+
+
 def report(args):
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
@@ -1107,6 +1180,11 @@ def report(args):
                       *(f"{name}_energy_rank_{rank}" for name in
                         ("ordinary_svd", "activation_svd") for rank in
                         (64, 128, 256, 512)))
+            fields = tuple(dict.fromkeys((*fields, *(
+                name for row in all_rows for name in row
+                if name.startswith(("aligned_residual_", "rotation_correction_",
+                                    "original_residual_")) or name in (
+                    "weight_error_fro", "activation_error_fro", "base_weight_error_fro")))))
             for row in all_rows:
                 key = (row["case"], int(row["rank"]))
                 grouped.setdefault(key, []).append(row)
@@ -1182,6 +1260,9 @@ def report(args):
                     fig.tight_layout()
                     fig.savefig(plot_dir / filename, dpi=160)
                     plt.close(fig)
+            if config.get("offline_gpa"):
+                offline_spectrum_plots(all_rows, args.checkpoint_dir, config["layers"],
+                                       max(config["ranks"]), plot_dir)
     summary_rows = []
     paths = ([out / case / "eval_metrics.json" for case in ("original", "A", "B")] +
              [out / case / f"rank_{rank}" / "eval_metrics.json"
@@ -1278,8 +1359,11 @@ def report(args):
     else:
         lines += ["Evaluation has not been run."]
     if config and config.get("cases") == ["E"]:
+        components = ("and original-space low-rank factors (no rotations)"
+                      if config.get("offline_gpa") else
+                      "alignment rotations, and low-rank factors")
         lines += ["", "Case E stores refined shared packed sketches, expert scales, "
-                  "alignment rotations, and low-rank factors. Intermediate B/D "
+                  f"{components}. Intermediate B/D "
                   "checkpoints are not saved. Calibration cache bytes are excluded "
                   "from inference checkpoint bytes. Original checkpoint bytes count "
                   "the whole BF16 model, while compressed checkpoint bytes count "
@@ -1302,6 +1386,7 @@ def main(argv=None):
         if manifest.exists():
             config = json.loads(manifest.read_text())
             if (config.get("alignment", False) != args.alignment or
+                    config.get("offline_gpa", False) != args.offline_gpa or
                     (args.alignment is True and config.get("alignment_block_size") !=
                      args.alignment_block_size) or
                     (args.alignment == "butterfly" and not
@@ -1342,6 +1427,8 @@ def main(argv=None):
                   "--hidden-cache", args.hidden_cache]
         if args.alignment is True:
             common += ["--alignment", "True", "--alignment_block_size", str(args.alignment_block_size)]
+            if args.offline_gpa:
+                common += ["--offline-gpa", "True"]
         elif args.alignment == "butterfly":
             common += ["--alignment", "butterfly", "--butterfly_depth",
                        str(args.butterfly_depth), "--butterfly_steps",
@@ -1403,6 +1490,7 @@ def main(argv=None):
             raise ValueError("Case E checkpoint uses the old QJL scaling convention; "
                              "recompress into a new checkpoint directory")
         if (config.get("alignment", False) != args.alignment or
+                config.get("offline_gpa", False) != args.offline_gpa or
                 (args.alignment is True and
                  config.get("alignment_block_size") != args.alignment_block_size) or
                 (args.alignment == "butterfly" and not

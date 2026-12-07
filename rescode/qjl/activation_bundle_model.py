@@ -296,6 +296,26 @@ def _svd_seed(config, layer, key, expert_id, case, rank):
                expert_id * 65537 + ord(case) * 4099 + rank)
 
 
+def _full_spectrum_metrics(singular, source_energy, prefix):
+    """Exact full-spectrum retention and absolute tail error at comparison ranks."""
+    energy = singular.float().square()
+    raw_total = float(source_energy)
+    total = max(raw_total, 1e-30)
+    cumulative = energy.cumsum(0)
+    result = {f"{prefix}_source_energy": total,
+              f"{prefix}_singular_count": singular.numel()}
+    for rank in (32, 64, 128, 256, 512, 1024):
+        kept = float(cumulative[min(rank, singular.numel()) - 1]) if singular.numel() else 0.
+        result[f"{prefix}_energy_rank_{rank}"] = min(1., kept / total) if raw_total else 1.
+        result[f"{prefix}_absolute_tail_error_rank_{rank}"] = math.sqrt(max(0., total - kept))
+    for threshold in (80, 90, 95):
+        target = threshold / 100 * total
+        result[f"{prefix}_rank_for_{threshold}pct"] = (min(singular.numel(), int(
+            torch.searchsorted(cumulative, target).item()) + 1)
+            if raw_total and singular.numel() else 0)
+    return result
+
+
 @torch.no_grad()
 def compress_layer(block, layer, calibration, config, banks, heldout=None, profile=None,
                    progress=None, alignment_history=None):
@@ -311,7 +331,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     only_e = config["cases"] == ["E"]
     full_diagnostics = config.get("diagnostics", "full") == "full"
     alignment = config.get("alignment", False)
+    offline_gpa = config.get("offline_gpa", False)
     is_butterfly = alignment == "butterfly"
+    if offline_gpa and (alignment is not True or config["cases"] != ["E"]):
+        raise ValueError("offline GPA requires block/full GPA and Case E only")
     if alignment and config["cases"] != ["E"]:
         raise ValueError("alignment compression supports case E only")
     base = {case: {"format": FORMAT, "layer": layer, "case": case, "projections": {}}
@@ -320,12 +343,15 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                      "projections": {}} for case in (() if only_e else ("C", "D"))}
     factor["E"] = {rank: {"format": FORMAT, "layer": layer, "case": "E", "rank": rank,
                           "scale_convention": CASE_E_SCALE_CONVENTION,
+                          **({"offline_gpa": True} if offline_gpa else {}),
                           "projections": {}} for rank in ranks}
     refined = {rank: {"format": FORMAT, "layer": layer, "case": "E", "rank": rank,
                       "scale_convention": CASE_E_SCALE_CONVENTION,
+                      **({"offline_gpa": True} if offline_gpa else {}),
                       "projections": {}} for rank in ranks}
     records, spectra = [], {}
     shared_input_cache = {}
+    original_root_cache = {}
     shared_g32 = None
     pending_events = []
     cuda_timing = next(block.parameters()).is_cuda
@@ -356,6 +382,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             progress(layer, key, -1, n_experts // k)
         if key == "down":
             shared_input_cache.clear()
+            original_root_cache.clear()
             shared_g32 = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -379,7 +406,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                            "sketches": {}, "group_id": {}, "scales": {}}
         parts_e = {rank: {"shape": (rows, cols), "d": bank.d, "groups": groups,
                           "sketches": {}, "group_id": {}, "scales": {}} for rank in ranks}
-        if alignment:
+        if alignment and not offline_gpa:
             for part in parts_e.values():
                 part["rotations"] = {}
         for case in factor:
@@ -397,6 +424,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             align_metrics = {}
             individual_alignment = [{} for _ in members]
             original_c = original_held_c = None
+            if only_e and not alignment:
+                align_metrics.update(similarity_metrics(w, members_sign, "before"))
+                align_metrics.update(similarity_metrics(w, members_sign, "after"))
             if alignment:
                 alignment_started = stage_start()
                 align_wall = time.perf_counter()
@@ -458,7 +488,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     align_metrics.update(similarity_metrics(fp32_w, signs_fp32, "after_fp32"))
                 for local, (expert_id, wi, original, qi, qi_fp32) in enumerate(
                         zip(members, w, original_w, rotation, rotation_fp32)):
-                    if qi is not None:
+                    if qi is not None and not offline_gpa:
                         q_cpu = ({"type": "butterfly", "angles": qi["angles"].cpu()}
                                  if is_butterfly else qi.cpu())
                         for part in parts_e.values():
@@ -519,6 +549,16 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 covariance_items.append(item)
             c = [item["covariance"] for item in covariance_items]
             roots = [item["roots"] for item in covariance_items]
+            original_roots = None
+            if offline_gpa:
+                original_roots = []
+                for expert_id, ci in zip(members, original_c):
+                    cached = original_root_cache.get(expert_id) if key in ("gate", "up") else None
+                    if cached is None or not torch.equal(cached[0], ci):
+                        cached = (ci, regularized_roots(ci, config["ridge"]))
+                        if key in ("gate", "up"):
+                            original_root_cache[expert_id] = cached
+                    original_roots.append(cached[1])
             cg = [item["cg"] for item in covariance_items]
             p = [item["projected_energy"] for item in covariance_items]
             stage_end("covariance_eigendecomposition_and_projection_seconds", covariance_started)
@@ -712,15 +752,35 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             source_energy = e_source_energies[local]
                             energy = float(singular[:rank].square().sum() /
                                            max(source_energy, 1e-30))
-                        parts_e[rank]["scales"][expert_id] = (e_scales[local] if rollback
-                                                               else refined_scale[local]).cpu()
+                        final_scale = e_scales[local] if rollback else refined_scale[local]
+                        final_code = aware if rollback else refined_code
+                        final_base = final_scale[:, None] * unscaled_base(
+                            final_code, g, qjl_correction=False)
+                        aligned_singular, aligned_source_energy = singular, source_energy
+                        if offline_gpa:
+                            # GPA decides only H and a. The deployed residual and
+                            # its activation geometry stay in original coordinates.
+                            original_residual = original_w[local] - final_base
+                            svd_started = stage_start()
+                            u, v, singular, energy, source_energy = svd_factors(
+                                original_residual, rank, original_c[local], config["ridge"],
+                                config["svd_method"], oversample=config.get("svd_oversample", 16),
+                                roots=original_roots[local], niter=config.get("svd_niter", 2),
+                                seed=_svd_seed(config, layer, key, expert_id, "E", rank),
+                                return_source_energy=True)
+                            stage_end("offline_original_svd_seconds", svd_started)
+                            source_energy = float(source_energy)
+                        parts_e[rank]["scales"][expert_id] = final_scale.cpu()
                         factor["E"][rank]["projections"][key][expert_id] = {"u": u.cpu(), "v": v.cpu()}
-                        if full_diagnostics:
+                        if full_diagnostics or offline_gpa:
                             spectra[f"{key}_{expert_id}_E_r{rank}"] = singular.cpu().numpy()
-                        final_base = (e_base[local] if rollback else
-                                      refined_scale[local][:, None] * unscaled)
                         approximation = final_base + u.float() @ v.float()
-                        base_loss = cached_activation_loss(w[local], final_base, c[local], denominators[local])
+                        metric_w = original_w[local] if offline_gpa else w[local]
+                        metric_c = original_c[local] if offline_gpa else c[local]
+                        metric_held_c = original_held_c[local] if offline_gpa else held_c[local]
+                        metric_denominator = activation_denominator(metric_w, metric_c)
+                        base_loss = cached_activation_loss(metric_w, final_base, metric_c,
+                                                           metric_denominator)
                         extra = {}
                         if alignment:
                             extra = {**spectrum_retention(singular, source_energy,
@@ -730,7 +790,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                      "bit_preservation_after_refinement": float((
                                          members_sign[local] == (aware if rollback else refined_code)
                                          ).float().mean())}
-                            if full_diagnostics:
+                            if full_diagnostics and not offline_gpa:
                                 ordinary_started = stage_start()
                                 ordinary_residual = w[local] - final_base
                                 ordinary = torch.linalg.svdvals(ordinary_residual.float())
@@ -741,29 +801,76 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                 extra["ordinary_spectrum_source_energy"] = ordinary_energy
                                 extra.update(original_space_metrics(original_w[local], approximation,
                                     rotation[local], original_c[local], original_held_c[local]))
+                        if offline_gpa:
+                            compared = (
+                                ("aligned_residual", w[local] - final_base, c[local],
+                                 roots[local], aligned_singular, aligned_source_energy),
+                                ("rotation_correction", original_w[local] - w[local],
+                                 original_c[local], original_roots[local], None, None),
+                                ("original_residual", original_w[local] - final_base,
+                                 original_c[local], original_roots[local], singular, source_energy))
+                            for label, residual_matrix, covariance, root_pair, aware_s, aware_energy in compared:
+                                ordinary = torch.linalg.svdvals(residual_matrix.float())
+                                aware_matrix = residual_matrix.float() @ root_pair[0]
+                                if aware_s is None or aware_s.numel() != min(aware_matrix.shape):
+                                    aware_s = torch.linalg.svdvals(aware_matrix)
+                                ordinary_energy = float(residual_matrix.float().square().sum())
+                                aware_energy = float(aware_matrix.square().sum())
+                                for kind, values, total in (("ordinary", ordinary, ordinary_energy),
+                                                            ("activation", aware_s, aware_energy)):
+                                    prefix = f"{label}_{kind}"
+                                    extra.update(_full_spectrum_metrics(values, total, prefix))
+                                    spectra[f"{key}_{expert_id}_{prefix}_r{rank}"] = values.cpu().numpy()
+                        original_metric_w = original_w[local] if alignment else w[local]
+                        original_metric_c = original_c[local] if alignment else c[local]
+                        original_metric_held = (original_held_c[local] if alignment else
+                                                held_c[local])
+                        deployed_base = (rotate_rows(final_base, rotation[local], inverse=True)
+                                         if alignment and not offline_gpa else final_base)
+                        deployed_approximation = (rotate_rows(approximation, rotation[local],
+                                                          inverse=True)
+                                                 if alignment and not offline_gpa else approximation)
+                        original_error = original_metric_w - deployed_approximation
+                        extra.update({
+                            "weight_error_fro": float(original_error.norm()),
+                            "activation_error_fro": math.sqrt(max(0., float(
+                                (original_error @ original_metric_c * original_error).sum()))),
+                            "base_weight_error_fro": float((original_metric_w - deployed_base).norm()),
+                            "weight_relative_error_original": float(original_error.norm() /
+                                original_metric_w.norm().clamp_min(1e-30)),
+                            "calibration_relative_l2_error_original": math.sqrt(max(0.,
+                                activation_loss(original_metric_w, deployed_approximation,
+                                                original_metric_c))),
+                        })
+                        if original_metric_held is not None:
+                            extra["heldout_relative_l2_error_original"] = math.sqrt(max(0.,
+                                activation_loss(original_metric_w, deployed_approximation,
+                                                original_metric_held)))
                         records.append({"layer": layer, "projection": key, "expert": expert_id,
                                         "group": group_id, "case": "E", "rank": rank,
                                         "pre_bundle_bit_agreement": pair_agreement,
                                         "bit_preservation": float((members_sign[local] ==
                                             (aware if rollback else refined_code)).float().mean()),
                                         "svd_energy": energy,
-                                        "base_weight_relative_error": float((w[local] -
+                                        "base_weight_relative_error": float((metric_w -
                                             final_base).norm() /
-                                             w[local].norm().clamp_min(1e-30)),
-                                        "residual_weight_ratio": float((w[local] - final_base).norm() /
-                                                                       w[local].norm().clamp_min(1e-30)),
+                                             metric_w.norm().clamp_min(1e-30)),
+                                        "residual_weight_ratio": float((metric_w - final_base).norm() /
+                                                                       metric_w.norm().clamp_min(1e-30)),
                                         "base_activation_loss": base_loss,
                                         "residual_activation_ratio": math.sqrt(base_loss),
                                         "theoretical_tail_error": math.sqrt(max(0., 1. - energy)),
                                         "spectrum_file": (f"spectrum_layer_{layer}.npz:{key}_{expert_id}_E_r{rank}"
-                                                          if full_diagnostics else None),
+                                                          if full_diagnostics or offline_gpa else None),
                                         "spectrum_source_energy": source_energy,
                                         "spectrum_is_estimate": config["svd_method"] == "randomized",
-                                        "activation_loss": before if rollback else after,
-                                        "heldout_activation_loss": (cached_activation_loss(w[local], approximation, held_c[local], held_denominators[local])
-                                                                    if held_c[local] is not None else None),
-                                        "weight_relative_error": float((w[local] - approximation).norm() /
-                                                                       w[local].norm().clamp_min(1e-30)),
+                                        "activation_loss": (cached_activation_loss(metric_w, approximation,
+                                            metric_c, metric_denominator) if offline_gpa else
+                                            before if rollback else after),
+                                        "heldout_activation_loss": (activation_loss(metric_w, approximation,
+                                            metric_held_c) if metric_held_c is not None else None),
+                                        "weight_relative_error": float((metric_w - approximation).norm() /
+                                                                       metric_w.norm().clamp_min(1e-30)),
                                         "pre_refine_loss": before, "post_refine_loss": after,
                                         "refine_rollback": rollback,
                                         "accepted_flip_ratio": refinement["accepted_flips"] / (rows * bank.d),
@@ -797,7 +904,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             for row in records:
                 if row["layer"] == layer and row["projection"] == key and row["group"] == group_id:
                     row["group_compression_seconds"] = group_seconds
-                    if alignment:
+                    if alignment or only_e:
                         row.update(align_metrics)
                         row.update(individual_alignment[members.index(row["expert"])])
             if progress is not None:
@@ -818,7 +925,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     if profile is not None:
         profile["activation_aware_residual_svd_seconds"] = (
             profile.get("svd_D_seconds", 0.) + profile.get("svd_D_for_E_seconds", 0.) +
-            profile.get("svd_E_seconds", 0.))
+            profile.get("svd_E_seconds", 0.) + profile.get("offline_original_svd_seconds", 0.))
     return base, factor, refined, records, spectra
 
 
@@ -833,12 +940,19 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
                    config.get("case_e_scale_convention", CASE_E_SCALE_CONVENTION) !=
                    CASE_E_SCALE_CONVENTION):
         raise ValueError("Case E checkpoint uses an incompatible scaling convention")
+    offline_gpa = bool(config.get("offline_gpa", False))
+    if case_e and (bool(base_state.get("offline_gpa", False)) != offline_gpa or
+                   (factor_state is not None and
+                    bool(factor_state.get("offline_gpa", False)) != offline_gpa)):
+        raise ValueError("Case E offline GPA checkpoint setting differs from manifest")
     device = next(block.parameters()).device
     n = len(block.experts)
     shared = {}
     for key in KEYS:
         part = base_state["projections"][key]
         validate_groups(part["groups"], n, config["group_size"])
+        if offline_gpa and part.get("rotations"):
+            raise ValueError("offline GPA checkpoint cannot contain rotations")
         shared[key] = {int(i): t.to(device) for i, t in part["sketches"].items()}
     experts = []
     for expert_id in range(n):
@@ -854,7 +968,10 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
                 stored = part["rotations"][expert_id]
                 rotations[key] = ({"type": "butterfly", "angles": stored["angles"].to(device)}
                                   if isinstance(stored, dict) else stored.to(device))
-            if config.get("alignment") == "butterfly":
+            if offline_gpa:
+                if key in rotations:
+                    raise ValueError("offline GPA inference cannot load rotations")
+            elif config.get("alignment") == "butterfly":
                 if key not in rotations or rotations[key]["angles"].dtype != torch.float32:
                     raise ValueError("missing or invalid butterfly angles")
             elif config.get("alignment", False):
@@ -911,6 +1028,9 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
         path = (root / f"base_E_r{rank}_layer_{layer}.pt" if case == "E" else
                 root / f"base_{'A' if case == 'A' else 'B'}_layer_{layer}.pt")
         state = torch.load(path, map_location="cpu", weights_only=False)
+        if case == "E" and bool(state.get("offline_gpa", False)) != bool(
+                config.get("offline_gpa", False)):
+            raise ValueError("Case E base checkpoint offline GPA setting differs")
         disk += path.stat().st_size
         for part in state["projections"].values():
             rows, cols = part["shape"]
@@ -918,6 +1038,8 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
             sketch += sum(t.numel() * t.element_size() for t in part["sketches"].values())
             scales += sum(t.numel() * t.element_size() for t in part["scales"].values())
             for value in part.get("rotations", {}).values():
+                if config.get("offline_gpa"):
+                    raise ValueError("offline GPA checkpoint cannot contain rotations")
                 tensor = value["angles"] if isinstance(value, dict) else value
                 rotation_bytes += tensor.numel() * tensor.element_size()
                 if isinstance(value, dict):
@@ -925,6 +1047,9 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
         if case in ("C", "D", "E"):
             path = root / f"factor_{case}_r{rank}_layer_{layer}.pt"
             factors = torch.load(path, map_location="cpu", weights_only=False)
+            if case == "E" and bool(factors.get("offline_gpa", False)) != bool(
+                    config.get("offline_gpa", False)):
+                raise ValueError("Case E factor checkpoint offline GPA setting differs")
             disk += path.stat().st_size
             lowrank += sum(t.numel() * t.element_size() for part in
                            factors["projections"].values() for expert in part.values()
@@ -936,4 +1061,5 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
             "actual_checkpoint_bytes": disk,
             "metadata_and_container_bytes": disk - sketch - scales - lowrank - rotation_bytes,
             "routed_weight_count": count, "effective_bpw": 8 * disk / count,
+            "expert_compression_ratio": 2 * count / disk,
             "bf16_storage_reduction": 1 - disk / (2 * count)}
