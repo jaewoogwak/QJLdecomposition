@@ -1,0 +1,44 @@
+{
+  "layer": 2,
+  "wall_seconds": 44.09780671307817,
+  "total_compression_seconds": 44.09780671307817,
+  "compression_without_spectrum_seconds": 44.086502050980926,
+  "spectrum_analysis_seconds": 0.0,
+  "profile_enabled": true,
+  "stages": {
+    "encoding_and_grouping_seconds": 0.7548158416748048,
+    "alignment_diagnostics_seconds": 1.193989954948425,
+    "gpa_fitting_seconds": 0.7844687061309813,
+    "alignment_seconds": 1.9823842926025392,
+    "covariance_transformation_seconds": 0.0846530880685897,
+    "covariance_eigendecomposition_seconds": 3.763189230918885,
+    "covariance_eigendecomposition_and_projection_seconds": 3.971661266326904,
+    "base_voting_and_scale_seconds": 1.1317196750640868,
+    "svd_D_seconds": 16.83259278106689,
+    "refinement_geometry_seconds": 0.26973849487304685,
+    "svd_E_seconds": 16.91807629394531,
+    "residual_reoptimization_seconds": 17.13433715820312,
+    "activation_aware_residual_svd_seconds": 33.7506690750122
+  },
+  "stages_exclusive": {
+    "encoding_and_grouping_seconds": 0.7548158416748048,
+    "alignment_diagnostics_seconds": 1.193989954948425,
+    "gpa_fitting_seconds": 0.7844687061309813,
+    "alignment_seconds": 0.003925631523133077,
+    "covariance_transformation_seconds": 0.0846530880685897,
+    "covariance_eigendecomposition_seconds": 3.763189230918885,
+    "covariance_eigendecomposition_and_projection_seconds": 0.12381894733942955,
+    "base_voting_and_scale_seconds": 1.1317196750640868,
+    "svd_D_seconds": 16.83259278106689,
+    "refinement_geometry_seconds": 0.26973849487304685,
+    "svd_E_seconds": 16.91807629394531,
+    "residual_reoptimization_seconds": 0.21626086425780855
+  },
+  "stage_time_basis": "CUDA events for GPU stages; wall clock for CPU stages",
+  "checkpoint_io_seconds": 0.6924329351168126,
+  "cpu_peak_rss_bytes": 8642191360,
+  "covariance_cache_bytes": 2964925354,
+  "gpu_peak_allocated_bytes": [
+    28837486592
+  ]
+}
