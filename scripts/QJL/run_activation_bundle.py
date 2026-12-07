@@ -28,7 +28,7 @@ from diagnose_codebook_base import atomic_json, select
 from rescode.evaluation import evaluate_fewshot
 from rescode.merging.eval_summary import report_eval_summary
 from rescode.qjl.activation_bundle_model import (CASES, FORMAT, CASE_E_SCALE_CONVENTION,
-                                                 checkpoint_sizes,
+                                                 analyze_offline_spectra, checkpoint_sizes,
                                                  compress_layer, load_checkpoint)
 from rescode.qjl.activation_bundle_model import KEYS, make_groups
 from rescode.qjl.activation_alignment import rotate_rows, similarity_metrics
@@ -84,6 +84,12 @@ def arguments(argv=None):
     p.add_argument("--offline-gpa", nargs="?", const="true", default="false",
                    type=str.lower, choices=("true", "false"),
                    help="use GPA for Case E sketch fitting only; store original-space residuals")
+    p.add_argument("--gpa-solver", choices=("legacy", "qr-reduced", "auto"), default="legacy")
+    p.add_argument("--gpa-svd-driver", choices=("auto", "gesvdj", "gesvd"), default="gesvdj")
+    p.add_argument("--gpa-polar-backend", choices=("svd", "qdwh"), default="svd")
+    p.add_argument("--gpa-cache-dir", type=Path)
+    p.add_argument("--spectrum-analysis", choices=("none", "sampled", "full"))
+    p.add_argument("--spectrum-layers", default="0,12,23")
     p.add_argument("--butterfly_depth", "--butterfly-depth", type=int, default=1)
     p.add_argument("--butterfly_steps", "--butterfly-steps", type=int, default=700)
     p.add_argument("--butterfly_lr", "--butterfly-lr", type=float, default=.01)
@@ -116,6 +122,12 @@ def arguments(argv=None):
     args.alignment = {"false": False, "true": True,
                       "butterfly": "butterfly"}[args.alignment]
     args.offline_gpa = args.offline_gpa == "true"
+    try:
+        args.spectrum_layers = sorted(set(int(x) for x in args.spectrum_layers.split(",") if x))
+    except ValueError:
+        p.error("--spectrum-layers requires comma-separated integer layer indices")
+    if args.spectrum_analysis is None:
+        args.spectrum_analysis = "full" if args.offline_gpa else ("full" if args.diagnostics == "full" else "none")
     if args.offline_gpa and args.alignment is not True:
         p.error("--offline-gpa True requires --alignment True")
     if args.mode in ("alignment-study", "alignment-compare"):
@@ -176,6 +188,7 @@ def arguments(argv=None):
     args.output_dir = args.output_dir.resolve()
     args.checkpoint_dir = (args.checkpoint_dir or args.output_dir / "checkpoint").resolve()
     args.cache_dir = (args.cache_dir or Path("results/activation_bundle/shared_cache")).resolve()
+    args.gpa_cache_dir = args.gpa_cache_dir.resolve() if args.gpa_cache_dir else None
     return args
 
 
@@ -399,6 +412,7 @@ def calibrate(args, model, tokenizer, layers):
 def _config(args, layers):
     source_path = args.cache_dir / "calibration_manifest.json"
     source = json.loads(source_path.read_text()) if source_path.exists() else None
+    spectrum_default = ("full" if args.offline_gpa or args.diagnostics == "full" else "none")
     return {"format": FORMAT, "model_path": str(args.model_path.resolve()),
             "calibration_source": source,
             "layers": layers, "qjl_d_factor": args.qjl_d_factor,
@@ -415,6 +429,18 @@ def _config(args, layers):
             **({"case_e_scale_convention": CASE_E_SCALE_CONVENTION}
                if "E" in args.cases else {}),
             **({"offline_gpa": True} if args.offline_gpa else {}),
+            **({"gpa_solver": args.gpa_solver} if args.alignment is True and
+               args.gpa_solver != "legacy" else {}),
+            **({"gpa_svd_driver": args.gpa_svd_driver} if args.alignment is True and
+               args.gpa_svd_driver != "gesvdj" else {}),
+            **({"gpa_polar_backend": args.gpa_polar_backend} if args.alignment is True and
+               args.gpa_polar_backend != "svd" else {}),
+            **({"gpa_cache_dir": str(args.gpa_cache_dir)} if args.alignment is True and
+               args.gpa_cache_dir else {}),
+            **({"spectrum_analysis": args.spectrum_analysis} if
+               args.spectrum_analysis != spectrum_default else {}),
+            **({"spectrum_layers": args.spectrum_layers} if
+               args.spectrum_analysis == "sampled" else {}),
             **({"diagnostics": "minimal"} if args.diagnostics == "minimal" else {}),
             **({"alignment": True, "alignment_block_size": args.alignment_block_size,
                 "alignment_dtype": "bfloat16", "alignment_max_iterations": 20,
@@ -819,7 +845,8 @@ def _layer_paths(root, layer, config):
               for case in ("C", "D", "E") if case in config["cases"]
               for rank in config["ranks"]]
     names.append(f"per_expert_layer_{layer}.csv")
-    if config.get("diagnostics", "full") == "full" or config.get("offline_gpa"):
+    if config.get("spectrum_analysis", "full" if config.get("offline_gpa") or
+                  config.get("diagnostics", "full") == "full" else "none") != "none":
         names.append(f"spectrum_layer_{layer}.npz")
     names.append(f"compression_layer_{layer}.json")
     if config.get("alignment") == "butterfly":
@@ -878,10 +905,15 @@ def compress(args, model, layers):
         started = time.perf_counter()
         stage_profile = {} if args.profile else None
         alignment_history = {} if args.alignment == "butterfly" else None
+        analyze_layer = (args.offline_gpa and
+                         (args.spectrum_analysis == "full" or
+                          (args.spectrum_analysis == "sampled" and layer in args.spectrum_layers)))
+        analysis_rotations = {} if analyze_layer else None
         base, factors, refined, records, spectra = compress_layer(model.model.layers[layer].mlp,
                                             layer, calibration, config, banks, heldout,
                                             profile=stage_profile, progress=progress,
-                                            alignment_history=alignment_history)
+                                            alignment_history=alignment_history,
+                                            analysis_rotations=analysis_rotations)
         bar.set_description_str(f"[compress] layer {layer}: checkpoint", refresh=False)
         checkpoint_started = time.perf_counter()
         if config.get("alignment") != "butterfly":
@@ -904,19 +936,45 @@ def compress(args, model, layers):
         if "E" in config["cases"]:
             for rank in config["ranks"]:
                 save_torch(root / f"factor_E_r{rank}_layer_{layer}.pt", factors["E"][rank])
+        factor_checkpoint_seconds = time.perf_counter() - checkpoint_started
+        compression_without_spectrum_seconds = time.perf_counter() - started
+        spectrum_analysis_seconds = 0.
+        if analyze_layer:
+            spectrum_started = time.perf_counter()
+            analyze_offline_spectra(model.model.layers[layer].mlp, layer, calibration,
+                                    config, banks, refined, records, spectra,
+                                    analysis_rotations)
+            spectrum_analysis_seconds = time.perf_counter() - spectrum_started
+            del analysis_rotations
+        diagnostic_io_started = time.perf_counter()
         fields = list(dict.fromkeys(key for row in records for key in row))
         save_csv(root / f"per_expert_layer_{layer}.csv",
                  [{key: row.get(key) for key in fields} for row in records])
-        if config.get("diagnostics", "full") == "full" or config.get("offline_gpa"):
+        if config.get("spectrum_analysis", "full" if config.get("offline_gpa") or
+                      config.get("diagnostics", "full") == "full" else "none") != "none":
             np.savez_compressed(root / f"spectrum_layer_{layer}.npz", **spectra)
         if alignment_history is not None:
             atomic_json(root / f"alignment_history_layer_{layer}.json", alignment_history)
-        checkpoint_seconds = time.perf_counter() - checkpoint_started
+        checkpoint_seconds = factor_checkpoint_seconds + time.perf_counter() - diagnostic_io_started
         total_compression_seconds = time.perf_counter() - started
+        exclusive_stages = dict(stage_profile or {})
+        for parent, children in (
+                ("alignment_seconds", ("gpa_fitting_seconds", "alignment_diagnostics_seconds")),
+                ("covariance_eigendecomposition_and_projection_seconds",
+                 ("covariance_transformation_seconds", "covariance_eigendecomposition_seconds")),
+                ("residual_reoptimization_seconds", ("svd_E_seconds",))):
+            if parent in exclusive_stages:
+                exclusive_stages[parent] = max(0., exclusive_stages[parent] -
+                    sum(stage_profile.get(child, 0.) for child in children))
+        exclusive_stages.pop("activation_aware_residual_svd_seconds", None)
         atomic_json(root / f"compression_layer_{layer}.json", {
             "layer": layer, "wall_seconds": total_compression_seconds,
             "total_compression_seconds": total_compression_seconds,
+            "compression_without_spectrum_seconds": compression_without_spectrum_seconds,
+            "spectrum_analysis_seconds": spectrum_analysis_seconds,
             "profile_enabled": args.profile, "stages": stage_profile or {},
+            "stages_exclusive": exclusive_stages,
+            "stage_time_basis": "CUDA events for GPU stages; wall clock for CPU stages",
             "checkpoint_io_seconds": checkpoint_seconds,
             "cpu_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
             "covariance_cache_bytes": cal_path.stat().st_size + held_path.stat().st_size,
@@ -1163,6 +1221,8 @@ def report(args):
                       "unanimous_bit_ratio_before", "unanimous_bit_ratio_after",
                       "conflicting_bit_ratio_before", "conflicting_bit_ratio_after",
                       "alignment_iterations", "alignment_gpa_loss",
+                      "gpa_auto_objective_gap", "gpa_auto_aligned_relative_gap",
+                      "gpa_qdwh_fallback_count",
                       "alignment_orthogonality_max_abs", "alignment_roundtrip_weight_rel_l2",
                       "alignment_norm_relative_error", "alignment_wall_seconds",
                       "alignment_butterfly_depth", "alignment_butterfly_angle_count",
@@ -1180,7 +1240,7 @@ def report(args):
                       "bit_preservation_after_refinement",
                       *(f"{name}_energy_rank_{rank}" for name in
                         ("ordinary_svd", "activation_svd") for rank in
-                        (64, 128, 256, 512)))
+                        (32, 64, 128, 256, 512, 1024)))
             fields = tuple(dict.fromkeys((*fields, *(
                 name for row in all_rows for name in row
                 if name.startswith(("aligned_residual_", "rotation_correction_",
@@ -1390,6 +1450,10 @@ def main(argv=None):
                     config.get("offline_gpa", False) != args.offline_gpa or
                     (args.alignment is True and config.get("alignment_block_size") !=
                      args.alignment_block_size) or
+                    (args.alignment is True and any((
+                        config.get("gpa_solver", "legacy") != args.gpa_solver,
+                        config.get("gpa_svd_driver", "gesvdj") != args.gpa_svd_driver,
+                        config.get("gpa_polar_backend", "svd") != args.gpa_polar_backend))) or
                     (args.alignment == "butterfly" and not
                      _butterfly_flags_match(config, args))):
                 raise ValueError("report alignment flags do not match checkpoint manifest")
@@ -1428,6 +1492,10 @@ def main(argv=None):
                   "--hidden-cache", args.hidden_cache]
         if args.alignment is True:
             common += ["--alignment", "True", "--alignment_block_size", str(args.alignment_block_size)]
+            common += ["--gpa-solver", args.gpa_solver, "--gpa-svd-driver", args.gpa_svd_driver,
+                       "--gpa-polar-backend", args.gpa_polar_backend]
+            if args.gpa_cache_dir:
+                common += ["--gpa-cache-dir", str(args.gpa_cache_dir)]
             if args.offline_gpa:
                 common += ["--offline-gpa", "True"]
         elif args.alignment == "butterfly":
@@ -1441,6 +1509,8 @@ def main(argv=None):
                        "--butterfly-sweep-tol", str(args.butterfly_sweep_tol)]
             if not args.butterfly_early_stopping:
                 common.append("--no-butterfly-early-stopping")
+        common += ["--spectrum-analysis", args.spectrum_analysis,
+                   "--spectrum-layers", ",".join(map(str, args.spectrum_layers))]
         if not args.length_bucketing:
             common.append("--no-length-bucketing")
         if args.profile:
@@ -1494,6 +1564,10 @@ def main(argv=None):
                 config.get("offline_gpa", False) != args.offline_gpa or
                 (args.alignment is True and
                  config.get("alignment_block_size") != args.alignment_block_size) or
+                (args.alignment is True and any((
+                    config.get("gpa_solver", "legacy") != args.gpa_solver,
+                    config.get("gpa_svd_driver", "gesvdj") != args.gpa_svd_driver,
+                    config.get("gpa_polar_backend", "svd") != args.gpa_polar_backend))) or
                 (args.alignment == "butterfly" and not
                  _butterfly_flags_match(config, args))):
             raise ValueError("evaluation alignment flags do not match checkpoint manifest")

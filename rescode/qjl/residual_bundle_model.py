@@ -40,7 +40,7 @@ def hamming_agreement(a, b, d):
     return a.shape[0] * d - different
 
 
-def make_pairs(sketches, d, method, seed):
+def make_pairs(sketches, d, method, seed, affinity=None):
     ids = sorted(sketches)
     if len(ids) % 2:
         raise ValueError("expert count must be even")
@@ -54,7 +54,8 @@ def make_pairs(sketches, d, method, seed):
         graph.add_nodes_from(order)
         for ix, i in enumerate(order):
             for j in order[ix + 1:]:
-                graph.add_edge(i, j, weight=hamming_agreement(sketches[i], sketches[j], d))
+                graph.add_edge(i, j, weight=(int(affinity[i, j]) if affinity is not None
+                                            else hamming_agreement(sketches[i], sketches[j], d)))
         matching = nx.algorithms.matching.max_weight_matching(
             graph, maxcardinality=True, weight="weight")
         pairs = [tuple(sorted(p)) for p in matching]

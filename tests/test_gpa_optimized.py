@@ -1,0 +1,148 @@
+"""GPA solver and polar backend checks independent of full-model evaluation."""
+
+import pytest
+import torch
+
+from rescode.qjl.activation_alignment import block_gpa, right_rotate
+from rescode.qjl.gpa_solvers import choose_svd_driver, polar_factor
+from rescode.qjl.activation_bundle_model import make_groups, packed_affinity
+from rescode.qjl.residual_bundle_model import hamming_agreement
+from rescode.qjl.activation_bundle_model import analyze_offline_spectra, compress_layer
+from test_activation_bundle import TinyModel, calibration, config
+
+
+def test_qr_reduced_matches_legacy_objective_and_orthogonality():
+    generator = torch.Generator().manual_seed(16)
+    weights = [torch.randn(7, 12, generator=generator) for _ in range(3)]
+    legacy, old = block_gpa(weights, 12, max_iterations=8)
+    reduced, new = block_gpa(weights, 12, max_iterations=8, solver="qr-reduced")
+    assert abs(old["alignment_gpa_loss"] - new["alignment_gpa_loss"]) < 1e-5
+    for rotation in reduced[1:]:
+        q = rotation[0]
+        assert torch.allclose(q.T @ q, torch.eye(12), atol=1e-5)
+    old_aligned = [right_rotate(weight, q) for weight, q in zip(weights, legacy)]
+    new_aligned = [right_rotate(weight, q) for weight, q in zip(weights, reduced)]
+    for a, b in zip(old_aligned, new_aligned):
+        assert torch.allclose(a, b, atol=2e-4)
+
+
+def test_qdwh_polar_matches_svd_or_falls_back():
+    generator = torch.Generator().manual_seed(13)
+    cross = torch.randn(2, 6, 6, generator=generator)
+    expected, _ = polar_factor(cross, "gesvdj", "svd")
+    actual, metadata = polar_factor(cross, "gesvdj", "qdwh")
+    assert torch.allclose(actual, expected, atol=1e-4)
+    assert metadata["gpa_qdwh_fallback_count"] >= 0
+
+
+def test_auto_driver_accepts_batched_gpa_cross():
+    if not torch.cuda.is_available():
+        return
+    cross = torch.randn(3, 2, 6, 6, device="cuda")
+    driver, metadata = choose_svd_driver(cross)
+    assert driver in ("gesvdj", "gesvd")
+    assert metadata["gpa_svd_driver_reason"] in (
+        "baseline_polar_preserved", "faster_equivalent_polar", "jacobi_unavailable",
+        "baseline_polar_preserved_cached", "faster_equivalent_polar_cached",
+        "jacobi_unavailable_cached")
+
+
+def test_blockwise_qr_request_uses_legacy():
+    weights = [torch.randn(7, 12) for _ in range(2)]
+    _, metrics = block_gpa(weights, 4, solver="qr-reduced")
+    assert metrics["gpa_solver_used"] == "legacy"
+
+
+def test_auto_solver_records_validation():
+    weights = [torch.randn(7, 12) for _ in range(3)]
+    _, metrics = block_gpa(weights, 12, solver="auto", validation_scope=(0, "gate"))
+    assert isinstance(metrics["gpa_auto_approved"], bool)
+    assert metrics["gpa_auto_objective_gap"] is not None
+
+
+def test_gpu_hamming_preserves_integer_ties():
+    sketches = [torch.randint(0, 256, (5, 3), dtype=torch.uint8) for _ in range(6)]
+    for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+        affinity = packed_affinity(sketches, 19, torch.device(device), batch_size=2)
+        for i in range(len(sketches)):
+            for j in range(i + 1, len(sketches)):
+                assert affinity[i, j] == hamming_agreement(sketches[i], sketches[j], 19)
+
+
+def test_gpu_grouping_matches_cpu_ties(monkeypatch):
+    if not torch.cuda.is_available():
+        return
+    sketches = [torch.randint(0, 256, (5, 3), dtype=torch.uint8) for _ in range(6)]
+    gpu = [make_groups(sketches, 19, size, "similarity", 11) for size in (2, 3)]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    cpu = [make_groups(sketches, 19, size, "similarity", 11) for size in (2, 3)]
+    assert gpu == cpu
+
+
+def test_gpa_intermediate_cache_resume_matches_fresh(tmp_path):
+    torch.manual_seed(29)
+    model = TinyModel()
+    options = config(("E",))
+    options.update(alignment=True, alignment_block_size=8, offline_gpa=True,
+                   gpa_solver="qr-reduced", gpa_cache_dir=str(tmp_path),
+                   spectrum_analysis="none", diagnostics="minimal")
+    first = compress_layer(model.model.layers[0].mlp, 0, calibration(),
+                           options, {}, calibration())
+    second = compress_layer(model.model.layers[0].mlp, 0, calibration(),
+                            options, {}, calibration())
+    assert list(tmp_path.glob("*_refined.pt"))
+    assert all(row["gpa_cache_hit"] for row in second[3])
+    for key in ("gate", "up", "down"):
+        a = first[2][3]["projections"][key]
+        b = second[2][3]["projections"][key]
+        for group in a["sketches"]:
+            torch.testing.assert_close(a["sketches"][group], b["sketches"][group])
+        for expert in a["scales"]:
+            torch.testing.assert_close(a["scales"][expert], b["scales"][expert])
+            for factor in ("u", "v"):
+                torch.testing.assert_close(first[1]["E"][3]["projections"][key][expert][factor],
+                                           second[1]["E"][3]["projections"][key][expert][factor])
+
+
+def test_qr_offline_and_aligned_freeze_same_base():
+    torch.manual_seed(31)
+    model = TinyModel()
+    options = config(("E",))
+    options.update(group_size=3, alignment=True, alignment_block_size=8,
+                   gpa_solver="qr-reduced", diagnostics="minimal",
+                   spectrum_analysis="none")
+    _, _, aligned, _, _ = compress_layer(model.model.layers[0].mlp, 0,
+                                         calibration(), options, {}, calibration())
+    offline = dict(options, offline_gpa=True)
+    _, factors, original, _, _ = compress_layer(model.model.layers[0].mlp, 0,
+                                                calibration(), offline, {}, calibration())
+    for key in ("gate", "up", "down"):
+        a = aligned[3]["projections"][key]
+        b = original[3]["projections"][key]
+        assert "rotations" not in b
+        for group in a["sketches"]:
+            torch.testing.assert_close(a["sketches"][group], b["sketches"][group])
+        for expert in a["scales"]:
+            torch.testing.assert_close(a["scales"][expert], b["scales"][expert])
+            assert set(factors["E"][3]["projections"][key][expert]) == {"u", "v"}
+
+
+def test_post_checkpoint_spectra_match_inline_analysis():
+    torch.manual_seed(41)
+    model = TinyModel()
+    options = config(("E",))
+    options.update(alignment=True, alignment_block_size=8, offline_gpa=True,
+                   diagnostics="minimal", spectrum_analysis="full")
+    cal = calibration()
+    direct = compress_layer(model.model.layers[0].mlp, 0, cal, options, {}, cal)
+    context = {}
+    staged = compress_layer(model.model.layers[0].mlp, 0, cal, options, {}, cal,
+                            analysis_rotations=context)
+    analyze_offline_spectra(model.model.layers[0].mlp, 0, cal, options, {},
+                            staged[2], staged[3], staged[4], context)
+    for a, b in zip(direct[3], staged[3]):
+        assert a["aligned_residual_ordinary_source_energy"] == pytest.approx(
+            b["aligned_residual_ordinary_source_energy"], rel=1e-4)
+        assert a["original_residual_activation_energy_rank_32"] == pytest.approx(
+            b["original_residual_activation_energy_rank_32"], abs=1e-4)
+    assert set(direct[4]) == set(staged[4])

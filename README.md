@@ -491,10 +491,60 @@ metrics, absolute weight and activation errors, similarity and bit metrics,
 and ordinary and activation-aware spectra for the aligned residual,
 `W(I-Q)` rotation correction, and original-space residual. Energy retention
 is recorded at ranks 32, 64, 128, 256, 512, and 1024, with minimum rank for
-80%, 90%, and 95% energy. Spectrum NPZ files and comparison plots are written
-even with `--diagnostics minimal`. Storage and GPU resident byte reports count
+80%, 90%, and 95% energy. By default, spectrum NPZ files and comparison plots
+are written even with `--diagnostics minimal`. Storage and GPU resident byte reports count
 zero alignment bytes for this option. Use separate output directories for No
 GPA, standard GPA, and Offline-only GPA when comparing all three methods.
+
+GPA performance options:
+
+- `--gpa-solver {legacy,qr-reduced,auto}` defaults to `legacy`. Full Gate/Up
+  GPA can use QR coordinates to run each polar step at 1408×1408 rather than
+  2048×2048; the full orthogonal rotation is reconstructed afterward. Down
+  and blockwise GPA keep the legacy path. `auto` compares both paths on its
+  first group for each shape and falls back to legacy if the objective,
+  aligned weights, or convergence check fails. On the current Qwen snapshot,
+  Gate/Up QR GPA preserved the GPA objective but changed final refined sketches
+  in the sampled groups, so `auto` conservatively selects legacy. Use explicit
+  `qr-reduced` only when that different sketch is acceptable for a separate
+  experiment.
+- `--gpa-svd-driver {gesvdj,gesvd,auto}` defaults to `gesvdj`. `auto` times
+  both CUDA drivers for each cross matrix shape and selects the faster driver
+  only when its polar factor and Procrustes objective nearly match `gesvdj`.
+  The sampled Qwen groups changed about 3–5% of final sketch bits with
+  explicit `gesvd`, so `auto` preserves the Jacobi baseline there.
+- `--gpa-polar-backend {svd,qdwh}` defaults to `svd`. QDWH is experimental;
+  numerical failures fall back to exact SVD and are recorded in alignment
+  metrics. Explicit `qr-reduced` with QDWH completed the sampled 0/12/23
+  Gate/Up groups without fallback and reduced group compression time, but its
+  final sketches differed from the Jacobi baseline. Validate full model
+  quality before treating it as an interchangeable checkpoint.
+- `--spectrum-analysis {none,sampled,full}` controls the extra Offline-only
+  GPA comparison SVDs. Its default is `full` for compatibility. `sampled`
+  runs them only for `--spectrum-layers` (default `0,12,23`), while required
+  rank SVD and reconstruction metrics still run on every layer. The comparison
+  spectra are computed after factor checkpoint creation and timed separately
+  in `compression_layer_*.json`. `none` skips
+  spectrum files. `--gpa-cache-dir` stores validated, atomic per-group GPA
+  rotations outside the final checkpoint for resuming incomplete layers.
+- `--profile` writes GPU stage times and wall time to each layer's
+  `compression_layer_*.json`. Run `scripts/QJL/benchmark_gpa_svd.py` to time
+  actual model expert weights and SVD drivers independently of calibration.
+
+For the optimized 24-layer experiment, use a fresh output directory:
+
+```bash
+/venv/main/bin/python scripts/QJL/run_activation_bundle.py \
+    --mode sweep --cases E --layers all --group-size 3 --pairing similarity \
+    --qjl-d-factor 2 --rank 256 --svd-method exact \
+    --alignment True --alignment-block-size 2048 --offline-gpa True \
+    --gpa-solver auto --gpa-svd-driver auto --gpa-polar-backend svd \
+    --diagnostics minimal --spectrum-analysis sampled --spectrum-layers 0,12,23 \
+    --profile --backend triton --task arc_easy,arc_challenge --eval-batch-size 16 \
+    --cache-dir results/activation_bundle/shared_cache_v2 \
+    --gpa-cache-dir results/activation_bundle/gpa_cache \
+    --output-dir results/activation_bundle/casee_full_gpa_offline_optimized_r256 --resume
+```
 
 ```bash
 python scripts/QJL/run_activation_bundle.py \

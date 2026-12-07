@@ -129,6 +129,9 @@ def test_comparison_rejects_mismatched_conditions_and_base(tmp_path):
     with pytest.raises(ValueError, match="alignment_block_size"):
         comparison._validate({**manifests, "offline_gpa": dict(offline,
                                                               alignment_block_size=16)})
+    with pytest.raises(ValueError, match="gpa_solver"):
+        comparison._validate({**manifests, "offline_gpa": dict(offline,
+                                                              gpa_solver="qr-reduced")})
     roots = [tmp_path / name for name in ("gpa", "offline")]
     for root in roots:
         (root / "checkpoint").mkdir(parents=True)

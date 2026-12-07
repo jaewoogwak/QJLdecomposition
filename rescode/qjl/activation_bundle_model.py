@@ -8,7 +8,9 @@ by inference. The format is separate from all previous QJL checkpoints.
 from __future__ import annotations
 
 import json
+import hashlib
 import math
+import os
 import time
 from pathlib import Path
 
@@ -44,14 +46,41 @@ def validate_groups(groups, n_experts, group_size):
         raise ValueError("each routed expert must occur exactly once")
 
 
+def packed_affinity(packed, d, device=None, batch_size=16):
+    """Exact agreement counts with one GPU transfer and batched bit counting."""
+    n = len(packed)
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    sketches = torch.stack([packed[i] for i in range(n)]).to(device)
+    pairs = torch.triu_indices(n, n, offset=1, device=device)
+    matrix = torch.zeros((n, n), dtype=torch.int64, device=device)
+    full, remainder = divmod(d, 8)
+    rows = sketches.shape[1]
+    for start in range(0, pairs.shape[1], batch_size):
+        left = pairs[0, start:start + batch_size]
+        right = pairs[1, start:start + batch_size]
+        different = torch.bitwise_xor(sketches[left], sketches[right])
+        if remainder:
+            different[..., full] &= (1 << remainder) - 1
+        # Bitwise shifts keep memory bounded and yield integer-exact ties.
+        count = torch.zeros(different.shape[0], device=device, dtype=torch.int64)
+        for bit in range(8):
+            count += ((different >> bit) & 1).sum(dim=(1, 2))
+        matrix[left, right] = rows * d - count
+    matrix = matrix + matrix.T
+    matrix.diagonal().fill_(rows * d)
+    return matrix.cpu()
+
+
 def make_groups(packed, d, group_size=2, pairing="similarity", seed=0):
     """Pair matching for K=2; deterministic balanced greedy groups for K>2."""
     n = len(packed)
     if n % group_size or group_size < 2:
         raise ValueError("expert count must be divisible by group size >= 2")
+    affinity = packed_affinity(packed, d) if pairing == "similarity" and torch.cuda.is_available() else None
     if group_size == 2:
         groups = [list(pair) for pair in make_pairs({i: packed[i] for i in range(n)},
-                                                    d, pairing, seed)]
+                                                    d, pairing, seed, affinity=affinity)]
         validate_groups(groups, n, group_size)
         return groups
     generator = torch.Generator(device="cpu").manual_seed(seed)
@@ -59,10 +88,11 @@ def make_groups(packed, d, group_size=2, pairing="similarity", seed=0):
     if pairing == "random":
         groups = [sorted(order[i:i + group_size]) for i in range(0, n, group_size)]
     elif pairing == "similarity":
-        affinity = torch.zeros((n, n), dtype=torch.int64)
-        for i in range(n):
-            for j in range(i + 1, n):
-                affinity[i, j] = affinity[j, i] = hamming_agreement(packed[i].cpu(), packed[j].cpu(), d)
+        if affinity is None:
+            affinity = torch.zeros((n, n), dtype=torch.int64)
+            for i in range(n):
+                for j in range(i + 1, n):
+                    affinity[i, j] = affinity[j, i] = hamming_agreement(packed[i].cpu(), packed[j].cpu(), d)
         remaining = set(range(n))
         groups = []
         positions = {expert: position for position, expert in enumerate(order)}
@@ -317,8 +347,57 @@ def _full_spectrum_metrics(singular, source_energy, prefix):
 
 
 @torch.no_grad()
+def analyze_offline_spectra(block, layer, calibration, config, banks, refined,
+                            records, spectra, rotations):
+    """Analyze frozen Offline-only GPA bases after factor checkpoints are built."""
+    row_index = {(row["projection"], row["expert"], row["rank"]): row
+                 for row in records if row["case"] == "E"}
+    for key, attr in PROJECTIONS.items():
+        weights = [getattr(expert, attr).weight.detach().float()
+                   for expert in block.experts]
+        rows, cols = weights[0].shape
+        bank = bank_for(banks, cols, config["qjl_d_factor"], config["projection_seed"])
+        projection = bank.get(cols, weights[0].device)
+        for rank, state in refined.items():
+            part = state["projections"][key]
+            for group_id, members in enumerate(part["groups"]):
+                bits = unpack_signs(part["sketches"][group_id].to(projection.device),
+                                    part["d"])
+                base = unscaled_base(bits, projection, qjl_correction=False)
+                group_rotations = rotations[(key, group_id)]
+                for local, expert_id in enumerate(members):
+                    original = weights[expert_id]
+                    q = (group_rotations[local].to(projection.device)
+                         if group_rotations[local] is not None else None)
+                    aligned = rotate_rows(original, q)
+                    scale = part["scales"][expert_id].to(projection.device)
+                    shared = scale[:, None] * base
+                    entry = calibration["experts"].get(expert_id, {}).get(key)
+                    original_c = (entry["covariance"].to(projection.device).float()
+                                  if entry is not None and entry.get("count", 0) else
+                                  torch.eye(cols, device=projection.device))
+                    aligned_c = rotate_covariance(original_c, q)
+                    original_root, _ = regularized_roots(original_c, config["ridge"])
+                    aligned_root, _ = regularized_roots(aligned_c, config["ridge"])
+                    for label, residual, root in (
+                            ("aligned_residual", aligned - shared, aligned_root),
+                            ("rotation_correction", original - aligned, original_root),
+                            ("original_residual", original - shared, original_root)):
+                        ordinary = torch.linalg.svdvals(residual.float())
+                        aware_matrix = residual.float() @ root
+                        aware = torch.linalg.svdvals(aware_matrix)
+                        for kind, values, total in (
+                                ("ordinary", ordinary, float(residual.float().square().sum())),
+                                ("activation", aware, float(aware_matrix.square().sum()))):
+                            prefix = f"{label}_{kind}"
+                            row_index[(key, expert_id, rank)].update(
+                                _full_spectrum_metrics(values, total, prefix))
+                            spectra[f"{key}_{expert_id}_{prefix}_r{rank}"] = values.cpu().numpy()
+
+
+@torch.no_grad()
 def compress_layer(block, layer, calibration, config, banks, heldout=None, profile=None,
-                   progress=None, alignment_history=None):
+                   progress=None, alignment_history=None, analysis_rotations=None):
     """Compress one layer; covariance and original weights die with this call."""
     n_experts = len(block.experts)
     k = config["group_size"]
@@ -330,6 +409,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     max_rank = max(ranks)
     only_e = config["cases"] == ["E"]
     full_diagnostics = config.get("diagnostics", "full") == "full"
+    spectrum_mode = config.get("spectrum_analysis", "full" if config.get("offline_gpa") else
+                               ("full" if full_diagnostics else "none"))
+    compare_spectra = analysis_rotations is None and (spectrum_mode == "full" or (spectrum_mode == "sampled" and
+                       layer in config.get("spectrum_layers", (0, 12, 23))))
     alignment = config.get("alignment", False)
     offline_gpa = config.get("offline_gpa", False)
     is_butterfly = alignment == "butterfly"
@@ -424,6 +507,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             align_metrics = {}
             individual_alignment = [{} for _ in members]
             original_c = original_held_c = None
+            cache_dir = fingerprint = None
             if only_e and not alignment:
                 align_metrics.update(similarity_metrics(w, members_sign, "before"))
                 align_metrics.update(similarity_metrics(w, members_sign, "after"))
@@ -457,7 +541,59 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         alignment_history[f"{layer}/{key}/{group_id}"] = history
                 else:
                     gpa_started = stage_start()
-                    rotation_fp32, fit_metrics = block_gpa(w, config["alignment_block_size"])
+                    cache_dir = config.get("gpa_cache_dir")
+                    cache_path = None
+                    fingerprint = None
+                    if cache_dir:
+                        cache_key = {"model_path": config.get("model_path"),
+                                     "model_identity": (config.get("model_identity") or
+                                         (config.get("calibration_source") or {}).get("model_identity")),
+                                     "calibration_source": config.get("calibration_source"),
+                                     "layer": layer, "projection": key, "members": members,
+                                     "group_size": config["group_size"],
+                                     "pairing_seed": config["pairing_seed"],
+                                     "alignment_block_size": config["alignment_block_size"],
+                                     "gpa_solver": config.get("gpa_solver", "legacy"),
+                                     "gpa_svd_driver": config.get("gpa_svd_driver", "gesvdj"),
+                                     "gpa_polar_backend": config.get("gpa_polar_backend", "svd"),
+                                     "dtype": "float32", "iterations": 20, "tolerance": 1e-5}
+                        fingerprint = hashlib.sha256(json.dumps(cache_key, sort_keys=True,
+                            default=str).encode()).hexdigest()
+                        cache_path = Path(cache_dir) / f"layer_{layer}_{key}_group_{group_id}_{fingerprint[:16]}.pt"
+                    cached_gpa = None
+                    if cache_path is not None and cache_path.exists():
+                        try:
+                            candidate = torch.load(cache_path, map_location="cpu", weights_only=False)
+                            expected_blocks = (cols + config["alignment_block_size"] - 1) // config["alignment_block_size"]
+                            valid_rotation = (len(candidate.get("rotation", ())) == len(members) and
+                                candidate["rotation"][0] is None and all(
+                                    q is not None and q.dtype == torch.float32 and
+                                    q.shape == (expected_blocks, config["alignment_block_size"],
+                                                config["alignment_block_size"])
+                                    for q in candidate["rotation"][1:]))
+                            if candidate.get("fingerprint") == fingerprint and valid_rotation:
+                                cached_gpa = candidate
+                        except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+                            pass
+                    if cached_gpa is None:
+                        rotation_fp32, fit_metrics = block_gpa(
+                            w, config["alignment_block_size"],
+                            solver=config.get("gpa_solver", "legacy"),
+                            svd_driver=config.get("gpa_svd_driver", "gesvdj"),
+                            polar_backend=config.get("gpa_polar_backend", "svd"),
+                            validation_scope=(layer, key))
+                        if cache_path is not None:
+                            cache_path.parent.mkdir(parents=True, exist_ok=True)
+                            temporary = cache_path.with_suffix(f".{os.getpid()}.tmp")
+                            torch.save({"fingerprint": fingerprint, "rotation": [
+                                q.cpu() if q is not None else None for q in rotation_fp32],
+                                "metrics": fit_metrics}, temporary)
+                            os.replace(temporary, cache_path)
+                        fit_metrics["gpa_cache_hit"] = False
+                    else:
+                        rotation_fp32 = [q.to(g.device) if q is not None else None
+                                         for q in cached_gpa["rotation"]]
+                        fit_metrics = {**cached_gpa["metrics"], "gpa_cache_hit": True}
                     stage_end("gpa_fitting_seconds", gpa_started)
                 align_metrics.update(fit_metrics)
                 diagnostics_started = stage_start()
@@ -476,6 +612,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 rotation = (rotation_fp32 if is_butterfly else
                             [qi.to(torch.bfloat16) if qi is not None else None
                              for qi in rotation_fp32])
+                if analysis_rotations is not None:
+                    analysis_rotations[(key, group_id)] = [
+                        qi.cpu() if qi is not None else None for qi in rotation]
                 fp32_w = ([rotate_rows(wi, qi) for wi, qi in zip(w, rotation_fp32)]
                           if full_diagnostics else None)
                 w = [rotate_rows(wi, qi) for wi, qi in zip(w, rotation)]
@@ -711,19 +850,67 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 stage_end("refinement_geometry_seconds", geometry_started)
                 for rank in ranks:
                     d_factors = [(u[:, :rank], v[:rank]) for u, v in e_factors]
-                    refine_started = stage_start()
-                    refine_wall_started = time.perf_counter()
-                    refined_code, refinement = refine_group(aware, w, c, e_scales, d_factors, g,
-                        sweeps=config["refine_sweeps"], block_size=config["refine_block"],
-                        row_chunk=config.get("refine_row_chunk", config["row_chunk"]),
-                        conflict_only=config["conflict_only"],
-                        geometry=geometry, qjl_correction=False)
-                    refine_wall_seconds = time.perf_counter() - refine_wall_started
-                    stage_end("bit_refinement_seconds", refine_started)
+                    refined_cache_path = None
+                    refined_fingerprint = None
+                    if cache_dir and fingerprint:
+                        refined_key = {"gpa_fingerprint": fingerprint, "rank": rank,
+                                       "ranks": ranks,
+                                       "refine_sweeps": config["refine_sweeps"],
+                                       "refine_block": config["refine_block"],
+                                       "refine_row_chunk": config.get("refine_row_chunk", config["row_chunk"]),
+                                       "conflict_only": config["conflict_only"],
+                                       "bundle_seed": config["bundle_seed"],
+                                       "projection_seed": config["projection_seed"],
+                                       "svd_method": config["svd_method"],
+                                       "svd_oversample": config.get("svd_oversample", 16),
+                                       "svd_niter": config.get("svd_niter", 2),
+                                       "svd_seed": config.get("svd_seed", 0),
+                                       "ridge": config["ridge"]}
+                        refined_fingerprint = hashlib.sha256(json.dumps(refined_key,
+                            sort_keys=True).encode()).hexdigest()
+                        refined_cache_path = Path(cache_dir) / (
+                            f"layer_{layer}_{key}_group_{group_id}_rank_{rank}_"
+                            f"{refined_fingerprint[:16]}_refined.pt")
+                    cached_refinement = None
+                    if refined_cache_path is not None and refined_cache_path.exists():
+                        try:
+                            candidate = torch.load(refined_cache_path, map_location="cpu",
+                                                   weights_only=False)
+                            valid_refinement = (candidate.get("code") is not None and
+                                candidate["code"].shape == aware.shape and
+                                len(candidate.get("scales", ())) == len(members) and
+                                all(scale.shape == (rows,) for scale in candidate["scales"]))
+                            if candidate.get("fingerprint") == refined_fingerprint and valid_refinement:
+                                cached_refinement = candidate
+                        except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+                            pass
+                    if cached_refinement is None:
+                        refine_started = stage_start()
+                        refine_wall_started = time.perf_counter()
+                        refined_code, refinement = refine_group(aware, w, c, e_scales, d_factors, g,
+                            sweeps=config["refine_sweeps"], block_size=config["refine_block"],
+                            row_chunk=config.get("refine_row_chunk", config["row_chunk"]),
+                            conflict_only=config["conflict_only"],
+                            geometry=geometry, qjl_correction=False)
+                        refine_wall_seconds = time.perf_counter() - refine_wall_started
+                        stage_end("bit_refinement_seconds", refine_started)
+                    else:
+                        refined_code = cached_refinement["code"].to(g.device)
+                        refinement = cached_refinement["metrics"]
+                        refine_wall_seconds = 0.
                     reoptimization_started = stage_start()
                     unscaled = unscaled_base(refined_code, g, qjl_correction=False)
-                    refined_scale = [optimized_scale(wi - ui.float() @ vi.float(), unscaled, ci)
-                                     for wi, ci, (ui, vi) in zip(w, c, d_factors)]
+                    refined_scale = ([optimized_scale(wi - ui.float() @ vi.float(), unscaled, ci)
+                                      for wi, ci, (ui, vi) in zip(w, c, d_factors)]
+                                     if cached_refinement is None else
+                                     [scale.to(g.device) for scale in cached_refinement["scales"]])
+                    if refined_cache_path is not None and cached_refinement is None:
+                        temporary = refined_cache_path.with_suffix(f".{os.getpid()}.tmp")
+                        torch.save({"fingerprint": refined_fingerprint,
+                                    "code": refined_code.cpu(),
+                                    "scales": [scale.cpu() for scale in refined_scale],
+                                    "metrics": refinement}, temporary)
+                        os.replace(temporary, refined_cache_path)
                     proposal = []
                     for local, expert_id in enumerate(members):
                         ri = w[local] - refined_scale[local][:, None] * unscaled
@@ -754,8 +941,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                            max(source_energy, 1e-30))
                         final_scale = e_scales[local] if rollback else refined_scale[local]
                         final_code = aware if rollback else refined_code
-                        final_base = final_scale[:, None] * unscaled_base(
-                            final_code, g, qjl_correction=False)
+                        final_base = final_scale[:, None] * ((unscaled_by_case["B"] if only_e else e_unscaled)
+                                                               if rollback else unscaled)
                         aligned_singular, aligned_source_energy = singular, source_energy
                         if offline_gpa:
                             # GPA decides only H and a. The deployed residual and
@@ -772,7 +959,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             source_energy = float(source_energy)
                         parts_e[rank]["scales"][expert_id] = final_scale.cpu()
                         factor["E"][rank]["projections"][key][expert_id] = {"u": u.cpu(), "v": v.cpu()}
-                        if full_diagnostics or offline_gpa:
+                        if spectrum_mode != "none":
                             spectra[f"{key}_{expert_id}_E_r{rank}"] = singular.cpu().numpy()
                         approximation = final_base + u.float() @ v.float()
                         metric_w = original_w[local] if offline_gpa else w[local]
@@ -801,7 +988,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                 extra["ordinary_spectrum_source_energy"] = ordinary_energy
                                 extra.update(original_space_metrics(original_w[local], approximation,
                                     rotation[local], original_c[local], original_held_c[local]))
-                        if offline_gpa:
+                        if offline_gpa and compare_spectra:
                             compared = (
                                 ("aligned_residual", w[local] - final_base, c[local],
                                  roots[local], aligned_singular, aligned_source_energy),
@@ -861,7 +1048,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "residual_activation_ratio": math.sqrt(base_loss),
                                         "theoretical_tail_error": math.sqrt(max(0., 1. - energy)),
                                         "spectrum_file": (f"spectrum_layer_{layer}.npz:{key}_{expert_id}_E_r{rank}"
-                                                          if full_diagnostics or offline_gpa else None),
+                                                          if spectrum_mode != "none" else None),
                                         "spectrum_source_energy": source_energy,
                                         "spectrum_is_estimate": config["svd_method"] == "randomized",
                                         "activation_loss": (cached_activation_loss(metric_w, approximation,

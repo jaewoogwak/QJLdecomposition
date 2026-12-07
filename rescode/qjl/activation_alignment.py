@@ -6,9 +6,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from .base_bundle_model import BundledBaseExpert
 from .activation_butterfly import ButterflyRotation, apply_butterfly
+from .gpa_solvers import choose_svd_driver, polar_factor
 
 ALIGNMENT_MAX_ITERATIONS = 20
 ALIGNMENT_TOL = 1e-5
+_AUTO_SOLVER_APPROVAL = {}
 
 
 def right_rotate(x, q):
@@ -49,13 +51,59 @@ def rotate_rows(x, rotation, inverse=False):
 
 @torch.no_grad()
 def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
-              tol=ALIGNMENT_TOL):
+              tol=ALIGNMENT_TOL, solver="legacy", svd_driver="gesvdj",
+              polar_backend="svd", validation_scope=None):
     """Fit FP32 block GPA, using an identity-padded final partial block."""
     if len(weights) < 2 or block_size < 1 or max_iterations < 1 or tol < 0:
         raise ValueError("invalid alignment group, block size or iteration count")
     m, n = weights[0].shape
     if any(w.shape != (m, n) for w in weights):
         raise ValueError("alignment weights must have the same shape")
+    if solver == "auto" and block_size >= n and m < n:
+        key = (weights[0].device, m, n, len(weights), svd_driver, polar_backend,
+               validation_scope)
+        if key not in _AUTO_SOLVER_APPROVAL:
+            reduced_error = None
+            try:
+                reduced_q, reduced_metrics = block_gpa(weights, block_size, max_iterations,
+                    tol, solver="qr-reduced", svd_driver=svd_driver,
+                    polar_backend=polar_backend, validation_scope=validation_scope)
+            except (RuntimeError, ValueError) as error:
+                reduced_error = str(error)
+            legacy_q, legacy_metrics = block_gpa(weights, block_size, max_iterations,
+                tol, solver="legacy", svd_driver=svd_driver,
+                polar_backend=polar_backend, validation_scope=validation_scope)
+            if reduced_error is None:
+                objective_gap = abs(reduced_metrics["alignment_gpa_loss"] -
+                                    legacy_metrics["alignment_gpa_loss"])
+                aligned_gap = max(float((right_rotate(w, qr) - right_rotate(w, old)).norm() /
+                                        w.norm().clamp_min(1e-30))
+                                  for w, qr, old in zip(weights, reduced_q, legacy_q))
+                # The downstream sign vote is sensitive to small aligned
+                # differences, so require near-identical aligned weights.
+                approved = (objective_gap <= 1e-6 and aligned_gap <= 1e-5 and
+                            reduced_metrics["alignment_converged"] and
+                            legacy_metrics["alignment_converged"])
+            else:
+                objective_gap = aligned_gap = None
+                approved = False
+            reason = (None if approved else reduced_error or
+                      "reference_objective_or_alignment_validation_failed")
+            _AUTO_SOLVER_APPROVAL[key] = (approved, objective_gap, aligned_gap, reason)
+            selected_q, selected_metrics = ((reduced_q, reduced_metrics) if approved else
+                                            (legacy_q, legacy_metrics))
+        else:
+            approved, objective_gap, aligned_gap, reason = _AUTO_SOLVER_APPROVAL[key]
+            selected_q, selected_metrics = block_gpa(weights, block_size,
+                max_iterations, tol, solver="qr-reduced" if approved else "legacy",
+                svd_driver=svd_driver, polar_backend=polar_backend,
+                validation_scope=validation_scope)
+        approved, objective_gap, aligned_gap, reason = _AUTO_SOLVER_APPROVAL[key]
+        selected_metrics.update({"gpa_auto_approved": approved,
+                                 "gpa_auto_objective_gap": objective_gap,
+                                 "gpa_auto_aligned_relative_gap": aligned_gap,
+                                 "gpa_auto_fallback_reason": reason})
+        return selected_q, selected_metrics
     b = block_size
     z_all = torch.stack([F.normalize(w.float(), dim=1, eps=1e-12)
                          for w in weights])
@@ -72,25 +120,49 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
     iterations = []
     relative_changes = []
     converged_all = True
+    solver_reasons = []
+    driver_metadata = {}
+    qdwh_fallbacks = 0
+    qdwh_reasons = {}
     for z in groups:
         block_total = z.square().sum().clamp_min(1e-30)
         initial_center = z.mean(0)
         initial_numerator += float((z - initial_center).square().sum())
-        center = z[0]
+        reduced = solver in ("qr-reduced", "auto") and z.shape[-1] > m
+        if reduced:
+            # Z_i^T=P_i[R_i;0]. The GPA center remains in the anchor's row
+            # space, so the polar step needs only R_i C (m by m).
+            frame, triangular = torch.linalg.qr(z.transpose(-1, -2), mode="complete")
+            small = triangular[..., :m, :].transpose(-1, -2).contiguous()
+            z_work = small
+            center = small[0]
+            solver_reasons.append("qr_reduced_full_row_rank_coordinates")
+        else:
+            z_work = z
+            center = z[0]
+            solver_reasons.append("legacy_down_or_blockwise" if solver != "legacy" else "legacy_requested")
         previous = None
         converged = False
         relative_change = None
         for iteration in range(max_iterations):
-            cross = z.transpose(-1, -2) @ center
-            # gesvdj is the exact Jacobi driver and is faster than gesvd for
-            # the 256-column GPA blocks on the target GPU. Keep the CPU path.
-            if cross.is_cuda:
-                u, _, vh = torch.linalg.svd(cross, full_matrices=False,
-                                            driver="gesvdj")
-            else:
-                u, _, vh = torch.linalg.svd(cross, full_matrices=False)
-            q = u @ vh
-            aligned = z @ q
+            cross = z_work.transpose(-1, -2) @ center
+            driver = svd_driver
+            if driver == "auto":
+                driver, metadata = choose_svd_driver(cross, scope=(validation_scope, reduced))
+                driver_metadata.update(metadata)
+            structurally_rank_deficient = (polar_backend == "qdwh" and not reduced and
+                                           cross.shape[-1] > m)
+            actual_backend = "svd" if structurally_rank_deficient else polar_backend
+            q, polar_metadata = polar_factor(cross, driver, actual_backend)
+            if structurally_rank_deficient:
+                count = cross.numel() // (cross.shape[-1] ** 2)
+                qdwh_fallbacks += count
+                qdwh_reasons["structural_rank_deficiency"] = (
+                    qdwh_reasons.get("structural_rank_deficiency", 0) + count)
+            qdwh_fallbacks += polar_metadata.get("gpa_qdwh_fallback_count", 0)
+            for reason in polar_metadata.get("gpa_qdwh_fallback_reasons", ()):
+                qdwh_reasons[reason] = qdwh_reasons.get(reason, 0) + 1
+            aligned = z_work @ q
             center = aligned.mean(0)
             # Orthogonality preserves ||z||_F. This is exactly the same GPA
             # objective without materializing the large centered tensor.
@@ -102,6 +174,12 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
                     break
             previous = loss
         q = q @ q[0].transpose(-1, -2)
+        if reduced:
+            identity = torch.eye(z.shape[-1] - m, device=q.device, dtype=q.dtype)
+            transforms = torch.zeros_like(frame)
+            transforms[..., :m, :m] = q
+            transforms[..., m:, m:] = identity
+            q = frame @ transforms @ frame[0].transpose(-1, -2)
         if q.shape[-1] < b:
             padded = torch.eye(b, device=q.device, dtype=q.dtype).expand(
                 len(weights), z.shape[1], b, b).clone()
@@ -119,7 +197,13 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
         "alignment_gpa_loss": final_numerator / float(total),
         "alignment_initial_objective": initial_numerator / float(total),
         "alignment_objective_relative_change": max(relative_changes, default=None),
-        "alignment_converged": converged_all}
+        "alignment_converged": converged_all,
+        "gpa_solver_used": "qr-reduced" if any("qr_reduced" in x for x in solver_reasons) else "legacy",
+        "gpa_solver_reasons": solver_reasons,
+        "gpa_svd_driver_used": driver,
+        "gpa_qdwh_fallback_count": qdwh_fallbacks,
+        "gpa_qdwh_fallback_reasons": qdwh_reasons,
+        **driver_metadata}
 
 
 def similarity_metrics(weights, signs, suffix):

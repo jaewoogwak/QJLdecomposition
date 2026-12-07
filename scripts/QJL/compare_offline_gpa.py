@@ -60,6 +60,11 @@ def _validate(manifests):
             manifests["gpa"].get("alignment_block_size") !=
             manifests["offline_gpa"].get("alignment_block_size")):
         raise ValueError("GPA and Offline-only GPA alignment/offline_gpa/alignment_block_size settings differ")
+    for setting, default in (("gpa_solver", "legacy"),
+                             ("gpa_svd_driver", "gesvdj"),
+                             ("gpa_polar_backend", "svd")):
+        if manifests["gpa"].get(setting, default) != manifests["offline_gpa"].get(setting, default):
+            raise ValueError(f"GPA and Offline-only GPA {setting} differs")
     return reference["ranks"][0]
 
 
