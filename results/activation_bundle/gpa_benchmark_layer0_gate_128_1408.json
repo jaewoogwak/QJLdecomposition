@@ -1,0 +1,115 @@
+[
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 128,
+    "stage": "single_polar",
+    "driver": "gesvdj",
+    "orthogonality": 0.0004924776148982346,
+    "objective": 131.15090942382812,
+    "wall_seconds": 0.05145895597524941,
+    "cuda_seconds": 0.05138633728027344
+  },
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 128,
+    "stage": "single_polar",
+    "driver": "gesvd",
+    "orthogonality": 3.6219091271050274e-05,
+    "objective": 131.14952087402344,
+    "wall_seconds": 0.132859573001042,
+    "cuda_seconds": 0.13281074523925782
+  },
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 128,
+    "stage": "full_gpa",
+    "solver": "legacy",
+    "aligned_gram": 406.44427490234375,
+    "alignment_iterations": 20,
+    "alignment_gpa_loss": 0.515308141708374,
+    "alignment_initial_objective": 0.665244131377249,
+    "alignment_objective_relative_change": 6.430725358061863e-05,
+    "alignment_converged": false,
+    "gpa_solver_used": "legacy",
+    "gpa_solver_reasons": [
+      "legacy_requested"
+    ],
+    "gpa_svd_driver_used": "gesvd",
+    "gpa_qdwh_fallback_count": 0,
+    "gpa_qdwh_fallback_reasons": {},
+    "wall_seconds": 9.53275383100845,
+    "cuda_seconds": 9.5327236328125
+  },
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 1408,
+    "stage": "single_polar",
+    "driver": "gesvdj",
+    "orthogonality": 0.029043519869446754,
+    "objective": 2333.285888671875,
+    "wall_seconds": 0.3034268352203071,
+    "cuda_seconds": 0.3034025573730469
+  },
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 1408,
+    "stage": "single_polar",
+    "driver": "gesvd",
+    "orthogonality": 0.00036823266418650746,
+    "objective": 2332.83349609375,
+    "wall_seconds": 0.40309414407238364,
+    "cuda_seconds": 0.4030649719238281
+  },
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 1408,
+    "stage": "full_gpa",
+    "solver": "legacy",
+    "aligned_gram": 634.1057739257812,
+    "alignment_iterations": 20,
+    "alignment_gpa_loss": 0.24346537102028584,
+    "alignment_initial_objective": 0.6652441458268599,
+    "alignment_objective_relative_change": 2.929725007793247e-05,
+    "alignment_converged": false,
+    "gpa_solver_used": "legacy",
+    "gpa_solver_reasons": [
+      "legacy_requested",
+      "legacy_requested"
+    ],
+    "gpa_svd_driver_used": "gesvd",
+    "gpa_qdwh_fallback_count": 0,
+    "gpa_qdwh_fallback_reasons": {},
+    "wall_seconds": 5.791395298903808,
+    "cuda_seconds": 5.79136572265625
+  }
+]

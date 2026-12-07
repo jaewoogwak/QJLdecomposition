@@ -1,0 +1,155 @@
+[
+  {
+    "layer": 0,
+    "projection": "gate",
+    "expert_ids": [
+      0,
+      2,
+      22
+    ],
+    "sketch_bit_difference": 177462,
+    "max_scale_absolute_difference": 5.977142427582294e-05,
+    "mean_activation_loss_legacy": 0.12645011395215988,
+    "mean_activation_loss_qr": 0.12607467422882715,
+    "mean_weight_error_legacy": 0.8238696257273356,
+    "mean_weight_error_qr": 0.8231463630994161,
+    "gpa_loss_legacy": 0.15234339237213135,
+    "gpa_loss_qr": 0.1523432731628418
+  },
+  {
+    "layer": 0,
+    "projection": "up",
+    "expert_ids": [
+      0,
+      2,
+      22
+    ],
+    "sketch_bit_difference": 197644,
+    "max_scale_absolute_difference": 6.960934115340933e-05,
+    "mean_activation_loss_legacy": 0.17401224250594774,
+    "mean_activation_loss_qr": 0.17396852374076843,
+    "mean_weight_error_legacy": 0.8222068746884664,
+    "mean_weight_error_qr": 0.8223956425984701,
+    "gpa_loss_legacy": 0.13402247428894043,
+    "gpa_loss_qr": 0.13402211666107178
+  },
+  {
+    "layer": 0,
+    "projection": "down",
+    "expert_ids": [
+      0,
+      2,
+      22
+    ],
+    "sketch_bit_difference": 0,
+    "max_scale_absolute_difference": 0.0,
+    "mean_activation_loss_legacy": 0.2084141249457995,
+    "mean_activation_loss_qr": 0.2084141249457995,
+    "mean_weight_error_legacy": 0.8059043089548746,
+    "mean_weight_error_qr": 0.8059043089548746,
+    "gpa_loss_legacy": 0.2233404517173767,
+    "gpa_loss_qr": 0.2233404517173767
+  },
+  {
+    "layer": 12,
+    "projection": "gate",
+    "expert_ids": [
+      0,
+      2,
+      22
+    ],
+    "sketch_bit_difference": 241246,
+    "max_scale_absolute_difference": 7.873344293329865e-05,
+    "mean_activation_loss_legacy": 0.17813766499360403,
+    "mean_activation_loss_qr": 0.17813864101966223,
+    "mean_weight_error_legacy": 0.7915431062380472,
+    "mean_weight_error_qr": 0.7918099959691366,
+    "gpa_loss_legacy": 0.15562093257904053,
+    "gpa_loss_qr": 0.15562105178833008
+  },
+  {
+    "layer": 12,
+    "projection": "up",
+    "expert_ids": [
+      0,
+      2,
+      22
+    ],
+    "sketch_bit_difference": 242465,
+    "max_scale_absolute_difference": 7.716523396084085e-05,
+    "mean_activation_loss_legacy": 0.21165173749128977,
+    "mean_activation_loss_qr": 0.2115149050951004,
+    "mean_weight_error_legacy": 0.7944995760917664,
+    "mean_weight_error_qr": 0.7943874994913737,
+    "gpa_loss_legacy": 0.14612650871276855,
+    "gpa_loss_qr": 0.14612650871276855
+  },
+  {
+    "layer": 12,
+    "projection": "down",
+    "expert_ids": [
+      0,
+      2,
+      22
+    ],
+    "sketch_bit_difference": 0,
+    "max_scale_absolute_difference": 0.0,
+    "mean_activation_loss_legacy": 0.2905598133802414,
+    "mean_activation_loss_qr": 0.2905598133802414,
+    "mean_weight_error_legacy": 0.77130260070165,
+    "mean_weight_error_qr": 0.77130260070165,
+    "gpa_loss_legacy": 0.2554450035095215,
+    "gpa_loss_qr": 0.2554450035095215
+  },
+  {
+    "layer": 23,
+    "projection": "gate",
+    "expert_ids": [
+      0,
+      2,
+      22
+    ],
+    "sketch_bit_difference": 224473,
+    "max_scale_absolute_difference": 7.65205331845209e-05,
+    "mean_activation_loss_legacy": 0.2015811155239741,
+    "mean_activation_loss_qr": 0.20122988522052765,
+    "mean_weight_error_legacy": 0.7998353838920593,
+    "mean_weight_error_qr": 0.7993156512578329,
+    "gpa_loss_legacy": 0.1359962821006775,
+    "gpa_loss_qr": 0.1359965205192566
+  },
+  {
+    "layer": 23,
+    "projection": "up",
+    "expert_ids": [
+      0,
+      2,
+      22
+    ],
+    "sketch_bit_difference": 225249,
+    "max_scale_absolute_difference": 0.000143061246490106,
+    "mean_activation_loss_legacy": 0.21620550751686096,
+    "mean_activation_loss_qr": 0.2156828617056211,
+    "mean_weight_error_legacy": 0.8093731999397278,
+    "mean_weight_error_qr": 0.8086328506469727,
+    "gpa_loss_legacy": 0.12952977418899536,
+    "gpa_loss_qr": 0.12952959537506104
+  },
+  {
+    "layer": 23,
+    "projection": "down",
+    "expert_ids": [
+      0,
+      2,
+      22
+    ],
+    "sketch_bit_difference": 0,
+    "max_scale_absolute_difference": 0.0,
+    "mean_activation_loss_legacy": 0.25204943120479584,
+    "mean_activation_loss_qr": 0.25204943120479584,
+    "mean_weight_error_legacy": 0.8003629247347513,
+    "mean_weight_error_qr": 0.8003629247347513,
+    "gpa_loss_legacy": 0.24536925554275513,
+    "gpa_loss_qr": 0.24536925554275513
+  }
+]

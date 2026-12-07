@@ -1,0 +1,26 @@
+{
+  "baseline_bf16_vs_legacy_fp32": {
+    "aligned_relative_l2_max": 0.0016584366094321012,
+    "pre_sign_agreement": 0.9996488690376282,
+    "final_shared_bit_agreement": 0.9817456603050232,
+    "max_scale_absolute_difference": 5.659094313159585e-06,
+    "gpa_loss_gap": 0.0,
+    "calibration_loss_gap": 3.384053707122803e-05
+  },
+  "baseline_bf16_vs_qr_qdwh_fp32": {
+    "aligned_relative_l2_max": 0.0017414329340681434,
+    "pre_sign_agreement": 0.9996481537818909,
+    "final_shared_bit_agreement": 0.9657209515571594,
+    "max_scale_absolute_difference": 5.7131575886160135e-05,
+    "gpa_loss_gap": 0.0004316568374633789,
+    "calibration_loss_gap": 0.0005801816781361713
+  },
+  "legacy_fp32_vs_qr_qdwh_fp32": {
+    "aligned_relative_l2_max": 0.0005308912950567901,
+    "pre_sign_agreement": 0.9999269843101501,
+    "final_shared_bit_agreement": 0.9659085869789124,
+    "max_scale_absolute_difference": 5.741303903050721e-05,
+    "gpa_loss_gap": 0.0004316568374633789,
+    "calibration_loss_gap": 0.0006140222152073993
+  }
+}

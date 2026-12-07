@@ -1,0 +1,48 @@
+{
+  "layer": 19,
+  "wall_seconds": 119.50784605718218,
+  "total_compression_seconds": 119.50784605718218,
+  "compression_without_spectrum_seconds": 119.46474777115509,
+  "spectrum_analysis_seconds": 0.0,
+  "profile_enabled": true,
+  "stages": {
+    "encoding_and_grouping_seconds": 0.8383014068603516,
+    "alignment_diagnostics_seconds": 1.4815987434387217,
+    "gpa_fitting_seconds": 46.831293640136714,
+    "alignment_seconds": 48.31758688354491,
+    "covariance_transformation_seconds": 0.08431769621372236,
+    "covariance_eigendecomposition_seconds": 3.756448157310486,
+    "covariance_eigendecomposition_and_projection_seconds": 6.244728790283204,
+    "base_voting_and_scale_seconds": 1.1995938663482668,
+    "svd_D_seconds": 16.728481475830073,
+    "refinement_geometry_seconds": 0.26995539164543153,
+    "bit_refinement_seconds": 10.228664871215821,
+    "svd_E_seconds": 16.824911697387673,
+    "residual_reoptimization_seconds": 17.533271209716794,
+    "offline_original_svd_seconds": 16.613419273376454,
+    "activation_aware_residual_svd_seconds": 50.16681244659419
+  },
+  "stages_exclusive": {
+    "encoding_and_grouping_seconds": 0.8383014068603516,
+    "alignment_diagnostics_seconds": 1.4815987434387217,
+    "gpa_fitting_seconds": 46.831293640136714,
+    "alignment_seconds": 0.004694499969474464,
+    "covariance_transformation_seconds": 0.08431769621372236,
+    "covariance_eigendecomposition_seconds": 3.756448157310486,
+    "covariance_eigendecomposition_and_projection_seconds": 2.403962936758995,
+    "base_voting_and_scale_seconds": 1.1995938663482668,
+    "svd_D_seconds": 16.728481475830073,
+    "refinement_geometry_seconds": 0.26995539164543153,
+    "bit_refinement_seconds": 10.228664871215821,
+    "svd_E_seconds": 16.824911697387673,
+    "residual_reoptimization_seconds": 0.7083595123291211,
+    "offline_original_svd_seconds": 16.613419273376454
+  },
+  "stage_time_basis": "CUDA events for GPU stages; wall clock for CPU stages",
+  "checkpoint_io_seconds": 0.31299085705541074,
+  "cpu_peak_rss_bytes": 9561493504,
+  "covariance_cache_bytes": 2964925606,
+  "gpu_peak_allocated_bytes": [
+    14188033536
+  ]
+}

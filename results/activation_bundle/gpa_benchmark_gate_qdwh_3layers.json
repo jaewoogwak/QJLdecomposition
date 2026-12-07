@@ -1,0 +1,242 @@
+[
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "single_polar",
+    "driver": "gesvdj",
+    "orthogonality": 0.053096260875463486,
+    "objective": 3590.4501953125,
+    "wall_seconds": 3.1174270340707153,
+    "cuda_seconds": 3.117320068359375
+  },
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "single_polar",
+    "driver": "gesvd",
+    "orthogonality": 0.00042845739517360926,
+    "objective": 3589.558349609375,
+    "wall_seconds": 0.6386536629870534,
+    "cuda_seconds": 0.63859814453125
+  },
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "full_gpa",
+    "solver": "legacy",
+    "aligned_gram": 709.7496948242188,
+    "alignment_iterations": 5,
+    "alignment_gpa_loss": 0.15316873788833618,
+    "alignment_initial_objective": 0.665244131377249,
+    "alignment_objective_relative_change": 2.334856567815325e-06,
+    "alignment_converged": true,
+    "gpa_solver_used": "legacy",
+    "gpa_solver_reasons": [
+      "legacy_requested"
+    ],
+    "gpa_svd_driver_used": "gesvd",
+    "gpa_qdwh_fallback_count": 15,
+    "wall_seconds": 4.091654306044802,
+    "cuda_seconds": 4.091618408203125
+  },
+  {
+    "layer": 0,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "full_gpa",
+    "solver": "qr-reduced",
+    "aligned_gram": 709.7498168945312,
+    "alignment_iterations": 5,
+    "alignment_gpa_loss": 0.1531686782836914,
+    "alignment_initial_objective": 0.665244131377249,
+    "alignment_objective_relative_change": 2.7239993291178796e-06,
+    "alignment_converged": true,
+    "gpa_solver_used": "qr-reduced",
+    "gpa_solver_reasons": [
+      "qr_reduced_full_row_rank_coordinates"
+    ],
+    "gpa_svd_driver_used": "gesvd",
+    "gpa_qdwh_fallback_count": 15,
+    "wall_seconds": 2.1818935468327254,
+    "cuda_seconds": 2.181862548828125
+  },
+  {
+    "layer": 12,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "single_polar",
+    "driver": "gesvdj",
+    "orthogonality": 0.05389555171132088,
+    "objective": 3576.5703125,
+    "wall_seconds": 1.5995191959664226,
+    "cuda_seconds": 1.5994923095703124
+  },
+  {
+    "layer": 12,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "single_polar",
+    "driver": "gesvd",
+    "orthogonality": 0.00043745714356191456,
+    "objective": 3575.694091796875,
+    "wall_seconds": 0.5779122558888048,
+    "cuda_seconds": 0.5778861694335937
+  },
+  {
+    "layer": 12,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "full_gpa",
+    "solver": "legacy",
+    "aligned_gram": 752.0477294921875,
+    "alignment_iterations": 5,
+    "alignment_gpa_loss": 0.157126784324646,
+    "alignment_initial_objective": 0.6659749348958334,
+    "alignment_objective_relative_change": 1.5173620357536017e-06,
+    "alignment_converged": true,
+    "gpa_solver_used": "legacy",
+    "gpa_solver_reasons": [
+      "legacy_requested"
+    ],
+    "gpa_svd_driver_used": "gesvd",
+    "gpa_qdwh_fallback_count": 15,
+    "wall_seconds": 2.9291252691764385,
+    "cuda_seconds": 2.929100341796875
+  },
+  {
+    "layer": 12,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "full_gpa",
+    "solver": "qr-reduced",
+    "aligned_gram": 752.047607421875,
+    "alignment_iterations": 5,
+    "alignment_gpa_loss": 0.15712714195251465,
+    "alignment_initial_objective": 0.6659749348958334,
+    "alignment_objective_relative_change": 1.5173585821801408e-06,
+    "alignment_converged": true,
+    "gpa_solver_used": "qr-reduced",
+    "gpa_solver_reasons": [
+      "qr_reduced_full_row_rank_coordinates"
+    ],
+    "gpa_svd_driver_used": "gesvd",
+    "gpa_qdwh_fallback_count": 15,
+    "wall_seconds": 2.1606536239851266,
+    "cuda_seconds": 2.16062353515625
+  },
+  {
+    "layer": 23,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "single_polar",
+    "driver": "gesvdj",
+    "orthogonality": 0.05224886164069176,
+    "objective": 3672.333251953125,
+    "wall_seconds": 1.502065408974886,
+    "cuda_seconds": 1.5020389404296874
+  },
+  {
+    "layer": 23,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "single_polar",
+    "driver": "gesvd",
+    "orthogonality": 0.00043583454680629075,
+    "objective": 3671.432373046875,
+    "wall_seconds": 0.5829373181331903,
+    "cuda_seconds": 0.5829151000976562
+  },
+  {
+    "layer": 23,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "full_gpa",
+    "solver": "legacy",
+    "aligned_gram": 847.78466796875,
+    "alignment_iterations": 5,
+    "alignment_gpa_loss": 0.1349090337753296,
+    "alignment_initial_objective": 0.6651470299923059,
+    "alignment_objective_relative_change": 1.3254390185389155e-06,
+    "alignment_converged": true,
+    "gpa_solver_used": "legacy",
+    "gpa_solver_reasons": [
+      "legacy_requested"
+    ],
+    "gpa_svd_driver_used": "gesvd",
+    "gpa_qdwh_fallback_count": 15,
+    "wall_seconds": 2.9212341730017215,
+    "cuda_seconds": 2.92120849609375
+  },
+  {
+    "layer": 23,
+    "projection": "gate",
+    "shape": [
+      1408,
+      2048
+    ],
+    "block_size": 2048,
+    "stage": "full_gpa",
+    "solver": "qr-reduced",
+    "aligned_gram": 847.784423828125,
+    "alignment_iterations": 5,
+    "alignment_gpa_loss": 0.13490921258926392,
+    "alignment_initial_objective": 0.6651470299923059,
+    "alignment_objective_relative_change": 8.836252315650373e-07,
+    "alignment_converged": true,
+    "gpa_solver_used": "qr-reduced",
+    "gpa_solver_reasons": [
+      "qr_reduced_full_row_rank_coordinates"
+    ],
+    "gpa_svd_driver_used": "gesvd",
+    "gpa_qdwh_fallback_count": 15,
+    "wall_seconds": 2.1512462988030165,
+    "cuda_seconds": 2.1512216796875
+  }
+]

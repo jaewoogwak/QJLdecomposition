@@ -1,0 +1,26 @@
+{
+  "baseline_vs_driver_only": {
+    "gpa_loss_gap": 0.00043141841888427734,
+    "aligned_fp32_relative_l2_max": 0.0005309026455506682,
+    "aligned_stored_relative_l2_max": 0.002401410136371851,
+    "pre_sign_bit_agreement": 0.9995108246803284,
+    "final_shared_bit_agreement": 0.9657960534095764,
+    "calibration_loss_gap": 0.0002200814584890909
+  },
+  "driver_only_vs_qr_only_relative_to_gesvd": {
+    "gpa_loss_gap": 1.1920928955078125e-07,
+    "aligned_fp32_relative_l2_max": 7.537904821219854e-06,
+    "aligned_stored_relative_l2_max": 0.002343395259231329,
+    "pre_sign_bit_agreement": 0.999507486820221,
+    "final_shared_bit_agreement": 0.9651655554771423,
+    "calibration_loss_gap": 0.00037543972333273223
+  },
+  "baseline_vs_qr_only_relative_to_gesvd": {
+    "gpa_loss_gap": 0.00043129920959472656,
+    "aligned_fp32_relative_l2_max": 0.0005306857638061047,
+    "aligned_stored_relative_l2_max": 0.002402001526206732,
+    "pre_sign_bit_agreement": 0.9995015859603882,
+    "final_shared_bit_agreement": 0.965559184551239,
+    "calibration_loss_gap": 0.0005955211818218231
+  }
+}
