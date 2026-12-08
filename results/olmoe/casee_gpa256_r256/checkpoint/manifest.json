@@ -1,0 +1,157 @@
+{
+  "format": "activation-aware-qjl-group-v1",
+  "model_path": "/root/models/OLMoE-1B-7B-0125-Instruct",
+  "calibration_source": {
+    "format": "activation-routed-covariance-v2",
+    "model_path": "/root/models/OLMoE-1B-7B-0125-Instruct",
+    "model_identity": {
+      "config.json": "272998dd7ba4846dcc682f0b5a46144f4bcd9dde8e94d2f17bd8e5cf2f23d6ce",
+      "model.safetensors.index.json": "0e2e1e0d8d357ac7af817cff28410c3dbad398f060c517a433e4076b2aae5579",
+      "hub_revision": "b89a7c4bc24fb9e55ce2543c9458ce0ca5c4650e",
+      "weight_shards": [
+        {
+          "name": "model-00001-of-00003.safetensors",
+          "bytes": 4997744872,
+          "etag": "61874210ca7c360f43f8c622cecc12441083d40190eae3b56bc9d6e1c0a30c1e"
+        },
+        {
+          "name": "model-00002-of-00003.safetensors",
+          "bytes": 4997235176,
+          "etag": "c523a43b8a17269d5fab33395048a83633f4d1d89c1958570cea738e2bbe80c9"
+        },
+        {
+          "name": "model-00003-of-00003.safetensors",
+          "bytes": 3843741912,
+          "etag": "97ae01e3519c52e63a018bca96ab17a89c4cd5cab1c6d742efed0fa5c0e2bb17"
+        }
+      ]
+    },
+    "architecture": {
+      "model_type": "olmoe",
+      "num_layers": 16,
+      "num_experts": 64,
+      "top_k": 8,
+      "hidden_size": 2048,
+      "intermediate_size": 1024,
+      "projection_shapes": {
+        "gate": [
+          1024,
+          2048
+        ],
+        "up": [
+          1024,
+          2048
+        ],
+        "down": [
+          2048,
+          1024
+        ]
+      },
+      "shared_expert": false,
+      "norm_topk_prob": false,
+      "activation": "silu"
+    },
+    "layers": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "calibration_size": 512,
+    "heldout_size": 128,
+    "max_length": 512,
+    "calibration_batch_size": 8,
+    "length_bucketing": true,
+    "calibration_jsonl": "/home/jaewoo/QJLdecomposition/results/olmoe/casee_gpa256_r256/data/wikitext103_calibration.jsonl",
+    "heldout_jsonl": "/home/jaewoo/QJLdecomposition/results/olmoe/casee_gpa256_r256/data/wikitext103_heldout.jsonl",
+    "calibration_sha256": "d6217d531676b6961983eed1c7ef04a4ebe4865b23759123dafd3b2c9c41931f",
+    "heldout_sha256": "2833a58dbf6efe09adb570fcd7e64ef6bfa2e698c159ddf4af53bbd8fcf318eb"
+  },
+  "architecture": {
+    "model_type": "olmoe",
+    "num_layers": 16,
+    "num_experts": 64,
+    "top_k": 8,
+    "hidden_size": 2048,
+    "intermediate_size": 1024,
+    "projection_shapes": {
+      "gate": [
+        1024,
+        2048
+      ],
+      "up": [
+        1024,
+        2048
+      ],
+      "down": [
+        2048,
+        1024
+      ]
+    },
+    "shared_expert": false,
+    "norm_topk_prob": false,
+    "activation": "silu"
+  },
+  "layers": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "qjl_d_factor": 2.0,
+  "rank": 256,
+  "ranks": [
+    256
+  ],
+  "group_size": 4,
+  "pairing": "similarity",
+  "projection_seed": 0,
+  "pairing_seed": 0,
+  "bundle_seed": 0,
+  "ridge": 0.0001,
+  "svd_method": "exact",
+  "svd_oversample": 16,
+  "svd_niter": 2,
+  "svd_seed": 0,
+  "refine_sweeps": 1,
+  "refine_block": 32,
+  "refine_row_chunk": 256,
+  "conflict_only": true,
+  "row_chunk": 64,
+  "cases": [
+    "E"
+  ],
+  "case_e_scale_convention": "raw-sign-projection-v1",
+  "gpa_cache_dir": "/home/jaewoo/QJLdecomposition/results/olmoe/gpa_cache",
+  "diagnostics": "minimal",
+  "alignment": true,
+  "alignment_block_size": 256,
+  "alignment_dtype": "bfloat16",
+  "alignment_max_iterations": 20,
+  "alignment_relative_tolerance": 1e-05,
+  "alignment_tail_policy": "padded_identity_v1"
+}
