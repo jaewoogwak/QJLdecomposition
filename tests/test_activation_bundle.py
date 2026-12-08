@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 from rescode.qjl.activation_bundle_model import (
-    FORMAT, activation_loss, checkpoint_sizes, compress_layer, install_layer,
+    FORMAT, _input_item_to_device, _random_ties, activation_loss, checkpoint_sizes, compress_layer, install_layer,
     load_checkpoint, make_groups, refine_group, regularized_roots,
     svd_factors, unscaled_base, validate_groups, vote,
 )
@@ -97,6 +97,46 @@ def test_weighted_vote_and_ties_exact():
     assert result[0, 2].item() is False
     tied = vote(signs, 99, [torch.ones(1, 3), torch.ones(1, 3)])
     assert torch.equal(tied, vote(signs, 99, [torch.ones(1, 3), torch.ones(1, 3)]))
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_chunked_vote_matches_full_fp32_vote(device):
+    torch.manual_seed(163)
+    signs = [torch.randint(0, 2, (11, 37), device=device, dtype=torch.bool)
+             for _ in range(4)]
+    scales = [torch.rand(11, device=device) for _ in signs]
+    energy = [torch.rand(37, device=device) for _ in signs]
+    weights = [scale[:, None].square() * projected[None, :]
+               for scale, projected in zip(scales, energy)]
+
+    def full_vote(added_weights):
+        values = torch.stack(signs).float().mul(2).sub(1)
+        scores = (values.sum(0) if added_weights is None else
+                  (values * torch.stack(added_weights)).sum(0))
+        return torch.where(scores > 0, torch.ones_like(scores, dtype=torch.bool),
+                           torch.where(scores < 0, torch.zeros_like(scores, dtype=torch.bool),
+                                       _random_ties(scores.shape, 17, scores.device)))
+
+    assert torch.equal(vote(signs, 17, row_chunk=3), full_vote(None))
+    assert torch.equal(vote(signs, 17, weights, row_chunk=3), full_vote(weights))
+    assert torch.equal(vote(signs, 17, row_chunk=3,
+                            weight_factors=(scales, energy)), full_vote(weights))
+    tied = [torch.ones_like(weight) for weight in weights]
+    assert torch.equal(vote(signs, 17, tied, row_chunk=3), full_vote(tied))
+
+
+def test_gate_up_workspace_roundtrip_on_cpu():
+    item = {"covariance": torch.randn(8, 8), "cg": torch.randn(8, 16),
+            "projected_energy": torch.randn(16),
+            "roots": (torch.randn(8, 8), torch.randn(8, 8))}
+    cached = _input_item_to_device(item, "cpu")
+    assert all(value.device.type == "cpu" for value in cached.values()
+               if isinstance(value, torch.Tensor))
+    assert all(root.device.type == "cpu" for root in cached["roots"])
+    loaded = _input_item_to_device(cached, "cuda" if torch.cuda.is_available() else "cpu")
+    for key in ("covariance", "cg", "projected_energy"):
+        assert torch.equal(item[key], loaded[key].cpu())
+    assert all(torch.equal(a, b.cpu()) for a, b in zip(item["roots"], loaded["roots"]))
 
 
 def test_covariance_loss_matches_direct_outputs_and_scale_is_optimal():
@@ -444,6 +484,25 @@ def test_gate_up_covariance_geometry_is_reused(monkeypatch):
     assert len(calls) == 12
     assert calls.count(torch.Size([8, 8])) == 6
     assert calls.count(torch.Size([6, 6])) == 6
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_gate_up_workspace_is_offloaded_and_reloaded(monkeypatch, device):
+    import rescode.qjl.activation_bundle_model as optimized
+    original = optimized._input_item_to_device
+    moves = []
+
+    def tracked(item, device):
+        moved = original(item, device)
+        moves.append((str(device), moved["covariance"].device.type))
+        return moved
+
+    monkeypatch.setattr(optimized, "_input_item_to_device", tracked)
+    cfg = config(("E",))
+    compress_layer(TinyModel().to(device).model.layers[0].mlp, 0, calibration(), cfg, {})
+    assert len(moves) == 12  # Six Gate writes and six Up reads.
+    assert all(target == "cpu" for target, _ in moves[:6])
+    assert all(torch.device(target).type == device for target, _ in moves[6:])
 
 
 @pytest.fixture(scope="module")

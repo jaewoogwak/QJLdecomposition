@@ -147,9 +147,12 @@ def save_torch(path: Path, payload):
 def save_csv(path: Path, rows: list[dict]):
     if not rows:
         return
+
+    fields = list(dict.fromkeys(key for row in rows for key in row))
+
     tmp = path.with_name(path.name + f".tmp{os.getpid()}")
     with tmp.open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]), lineterminator="\n")
+        writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
     os.replace(tmp, path)

@@ -195,14 +195,39 @@ def _weight_signs(weight, projection, row_chunk):
                        projection >= 0) for start in range(0, weight.shape[0], row_chunk)])
 
 
-def vote(signs, seed, weights=None):
-    """Boolean [expert,row,bit] majority or weighted vote with seeded ties."""
-    signs = torch.stack(signs)
-    values = signs.float().mul(2).sub(1)
-    scores = values.sum(0) if weights is None else (values * torch.stack(weights)).sum(0)
-    return torch.where(scores > 0, torch.ones_like(scores, dtype=torch.bool),
-                       torch.where(scores < 0, torch.zeros_like(scores, dtype=torch.bool),
-                                   _random_ties(scores.shape, seed, scores.device)))
+def vote(signs, seed, weights=None, *, row_chunk=64, weight_factors=None):
+    """FP32 majority or weighted vote, allocating only one row chunk at a time."""
+    if row_chunk < 1 or (weights is not None and weight_factors is not None):
+        raise ValueError("invalid voting chunk or weight arguments")
+    rows, bits = signs[0].shape
+    ties = _random_ties((rows, bits), seed, signs[0].device)
+    result = torch.empty((rows, bits), dtype=torch.bool, device=signs[0].device)
+    for start in range(0, rows, row_chunk):
+        stop = min(start + row_chunk, rows)
+        values = torch.stack([sign[start:stop] for sign in signs]).float().mul(2).sub(1)
+        if weight_factors is not None:
+            scales, projected_energy = weight_factors
+            chunk_weights = torch.stack([
+                scale[start:stop, None].square() * energy[None, :]
+                for scale, energy in zip(scales, projected_energy)])
+            scores = (values * chunk_weights).sum(0)
+        elif weights is not None:
+            chunk_weights = torch.stack([weight[start:stop] for weight in weights])
+            scores = (values * chunk_weights).sum(0)
+        else:
+            scores = values.sum(0)
+        result[start:stop] = torch.where(
+            scores > 0, torch.ones_like(scores, dtype=torch.bool),
+            torch.where(scores < 0, torch.zeros_like(scores, dtype=torch.bool),
+                        ties[start:stop]))
+    return result
+
+
+def _input_item_to_device(item, device):
+    """Move the Gate/Up reusable covariance workspace as one expert item."""
+    return {key: (tuple(t.to(device) for t in value) if isinstance(value, tuple)
+                  else value.to(device)) if value is not None else None
+            for key, value in item.items()}
 
 
 def unscaled_base(signs, g, *, qjl_correction=True):
@@ -807,8 +832,12 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 stage_end("alignment_seconds", alignment_started)
             covariance_started = stage_start()
             covariance_items = []
+            item = c_i = cg_i = roots_i = None
             for local, (expert_id, entry) in enumerate(zip(members, entries)):
-                item = shared_input_cache.get(expert_id) if not alignment and key in ("gate", "up") else None
+                cached_item = (shared_input_cache.get(expert_id)
+                               if not alignment and key in ("gate", "up") else None)
+                item = (_input_item_to_device(cached_item, g.device)
+                        if cached_item is not None else None)
                 if item is None:
                     c_i = (original_c[local] if alignment else
                            (entry["covariance"].to(g.device).float() if entry is not None and
@@ -826,7 +855,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             "projected_energy": (cg_i * g32).sum(0),
                             "roots": roots_i}
                     if not alignment and key in ("gate", "up"):
-                        shared_input_cache[expert_id] = item
+                        # Up reuses Gate's FP32 geometry without retaining every
+                        # expert's covariance workspace on the GPU.
+                        shared_input_cache[expert_id] = _input_item_to_device(item, "cpu")
                 covariance_items.append(item)
             c = [item["covariance"] for item in covariance_items]
             roots = [item["roots"] for item in covariance_items]
@@ -835,11 +866,14 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 original_roots = []
                 for expert_id, ci in zip(members, original_c):
                     cached = original_root_cache.get(expert_id) if key in ("gate", "up") else None
-                    if cached is None or not torch.equal(cached[0], ci):
-                        cached = (ci, regularized_roots(ci, config["ridge"]))
+                    if cached is None or not torch.equal(cached[0], ci.cpu()):
+                        roots_on_device = regularized_roots(ci, config["ridge"])
                         if key in ("gate", "up"):
-                            original_root_cache[expert_id] = cached
-                    original_roots.append(cached[1])
+                            original_root_cache[expert_id] = (ci.cpu(),
+                                tuple(root.cpu() for root in roots_on_device))
+                    else:
+                        roots_on_device = tuple(root.to(g.device) for root in cached[1])
+                    original_roots.append(roots_on_device)
             cg = [item["cg"] for item in covariance_items]
             p = [item["projected_energy"] for item in covariance_items]
             stage_end("covariance_eigendecomposition_and_projection_seconds", covariance_started)
@@ -855,10 +889,11 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                  for wi, ci in zip(w, held_c)]
             s = [x.norm(dim=1) for x in w]
             base_started = stage_start()
-            majority = (vote(members_sign, _seeds(config, layer, key, group_id))
+            majority = (vote(members_sign, _seeds(config, layer, key, group_id),
+                             row_chunk=config["row_chunk"])
                         if not only_e else None)
             aware = vote(members_sign, _seeds(config, layer, key, group_id),
-                         [si[:, None].square() * pi[None, :] for si, pi in zip(s, p)])
+                         row_chunk=config["row_chunk"], weight_factors=(s, p))
             code = ({"A": majority, "B": aware} if not only_e else {"B": aware})
             scales = {}
             unscaled_by_case = {case: unscaled_base(
@@ -1316,14 +1351,19 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         row.update(individual_alignment[members.index(row["expert"])])
             if progress is not None:
                 progress(layer, key, group_id, len(groups))
-            if has_meta:
+            if has_meta or not alignment:
                 del w, members_sign, covariance_items, c, roots, cg, p
-                del base_approx, residual, unscaled_by_case, held_c
-                del denominators, held_denominators, s, scales
+                del item, c_i, cg_i, roots_i, cached_item
+                del base_approx, residual, unscaled_by_case, held_c, base_losses
+                del denominators, held_denominators, s, scales, code, aware, unscaled, f
                 if alignment:
                     del original_w, original_c, original_held_c, rotation_fp32
                 if "E" in config["cases"]:
                     del e_base, e_residual, e_scales, e_factors, d_factors, proposal
+                    del geometry, refined_code, refined_scale, ri, approximation
+                    del final_base, original_error, deployed_base, deployed_approximation
+                if offline_gpa:
+                    del original_roots, roots_on_device
         for case in parts:
             base[case]["projections"][key] = parts[case]
         for rank in ranks:
