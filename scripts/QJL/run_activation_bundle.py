@@ -87,6 +87,7 @@ def arguments(argv=None):
                    type=str.lower, choices=("true", "false"),
                    help="use GPA for Case E sketch fitting only; store original-space residuals")
     p.add_argument("--gpa-solver", choices=("legacy", "qr-reduced", "qr-hybrid", "auto"), default="legacy")
+    p.add_argument("--gpa-objective", choices=("weight", "activation-simple"), default="weight")
     p.add_argument("--gpa-svd-driver", choices=("auto", "gesvdj", "gesvd"), default="gesvdj")
     p.add_argument("--gpa-polar-backend", choices=("svd", "qdwh"), default="svd")
     p.add_argument("--gpa-cache-dir", type=Path)
@@ -126,6 +127,11 @@ def arguments(argv=None):
     args.alignment = {"false": False, "true": True,
                       "butterfly": "butterfly"}[args.alignment]
     args.offline_gpa = args.offline_gpa == "true"
+    if args.gpa_objective == "activation-simple" and (
+            args.alignment is not True or args.gpa_solver != "legacy" or
+            args.gpa_polar_backend != "svd"):
+        p.error("--gpa-objective activation-simple requires --alignment True, "
+                "--gpa-solver legacy and --gpa-polar-backend svd")
     args.spectrum_layers_explicit = "--spectrum-layers" in (argv if argv is not None else sys.argv[1:])
     if args.gpa_only and args.mode != "compress":
         p.error("--gpa-only requires --mode compress")
@@ -457,6 +463,8 @@ def _config(args, layers):
             **({"offline_gpa": True} if args.offline_gpa else {}),
             **({"gpa_solver": args.gpa_solver} if args.alignment is True and
                args.gpa_solver != "legacy" else {}),
+            **({"gpa_objective": args.gpa_objective} if args.alignment is True and
+               args.gpa_objective != "weight" else {}),
             **({"gpa_svd_driver": args.gpa_svd_driver} if args.alignment is True and
                args.gpa_svd_driver != "gesvdj" else {}),
             **({"gpa_polar_backend": args.gpa_polar_backend} if args.alignment is True and
@@ -875,7 +883,8 @@ def _layer_paths(root, layer, config):
                   config.get("diagnostics", "full") == "full" else "none") != "none":
         names.append(f"spectrum_layer_{layer}.npz")
     names.append(f"compression_layer_{layer}.json")
-    if config.get("alignment") == "butterfly":
+    if (config.get("alignment") == "butterfly" or
+            config.get("gpa_objective", "weight") == "activation-simple"):
         names.append(f"alignment_history_layer_{layer}.json")
     return [root / name for name in names]
 
@@ -903,7 +912,13 @@ def cache_gpa(args, model, layers):
     try:
         for layer in layers:
             block = model.model.layers[layer].mlp
-            compress_layer(block, layer, None, config, banks,
+            calibration = None
+            if args.gpa_objective == "activation-simple":
+                path = args.cache_dir / f"calibration_layer_{layer}.pt"
+                if not path.is_file():
+                    raise FileNotFoundError(f"activation-simple GPA requires {path}")
+                calibration = torch.load(path, map_location="cpu", weights_only=False)
+            compress_layer(block, layer, calibration, config, banks,
                            progress=progress, gpa_only=True)
             block.experts = nn.ModuleList(nn.Identity() for _ in block.experts)
     finally:
@@ -961,7 +976,7 @@ def compress(args, model, layers):
             torch.cuda.reset_peak_memory_stats()
         started = time.perf_counter()
         stage_profile = {} if args.profile else None
-        alignment_history = {} if args.alignment == "butterfly" else None
+        alignment_history = {} if args.alignment else None
         analyze_layer = (args.offline_gpa and
                          (args.spectrum_analysis == "full" or
                           (args.spectrum_analysis == "sampled" and layer in args.spectrum_layers)))
@@ -1010,7 +1025,7 @@ def compress(args, model, layers):
         if config.get("spectrum_analysis", "full" if config.get("offline_gpa") or
                       config.get("diagnostics", "full") == "full" else "none") != "none":
             np.savez_compressed(root / f"spectrum_layer_{layer}.npz", **spectra)
-        if alignment_history is not None:
+        if alignment_history:
             atomic_json(root / f"alignment_history_layer_{layer}.json", alignment_history)
         checkpoint_seconds = factor_checkpoint_seconds + time.perf_counter() - diagnostic_io_started
         total_compression_seconds = time.perf_counter() - started
@@ -1092,6 +1107,8 @@ def evaluation_signature(args, case, rank):
                                             manifest.exists() else None)}
     if args.offline_gpa and case != "original":
         signature["offline_gpa"] = True
+    if args.gpa_objective != "weight" and case != "original":
+        signature["gpa_objective"] = args.gpa_objective
     if args.alignment == "butterfly" and case != "original":
         signature.update({"alignment": "butterfly", "butterfly_depth": args.butterfly_depth,
                           "butterfly_steps": args.butterfly_steps,
@@ -1270,6 +1287,7 @@ def report(args):
                       "activation_loss", "heldout_activation_loss",
                       "activation_relative_l2_error", "heldout_relative_l2_error",
                       "weight_relative_error", "svd_energy", "theoretical_tail_error",
+                      "activation_svd_absolute_tail_error_fro",
                       "accepted_flip_ratio", "matrix_cosine_before", "matrix_cosine_after",
                       "row_cosine_before", "row_cosine_after",
                       "row_cosine_p10_before", "row_cosine_p50_before", "row_cosine_p90_before",
@@ -1279,6 +1297,14 @@ def report(args):
                       "unanimous_bit_ratio_before", "unanimous_bit_ratio_after",
                       "conflicting_bit_ratio_before", "conflicting_bit_ratio_after",
                       "alignment_iterations", "alignment_gpa_loss",
+                      "alignment_activation_loss", "alignment_initial_activation_loss",
+                      "alignment_fp_center_weight_loss",
+                      "alignment_fp_center_calibration_activation_loss",
+                      "alignment_fp_center_heldout_activation_loss",
+                      "alignment_fp_center_calibration_activation_error_fro",
+                      "alignment_fp_center_heldout_activation_error_fro",
+                      "gpa_polar_fallback_count", "gpa_zero_token_fallback_count",
+                      "gpa_fitting_wall_seconds", "gpa_cache_load_wall_seconds",
                       "gpa_auto_objective_gap", "gpa_auto_aligned_relative_gap",
                       "gpa_qdwh_fallback_count",
                       "alignment_orthogonality_max_abs", "alignment_roundtrip_weight_rel_l2",
@@ -1513,6 +1539,7 @@ def main(argv=None):
                      args.alignment_block_size) or
                     (args.alignment is True and any((
                         config.get("gpa_solver", "legacy") != args.gpa_solver,
+                        config.get("gpa_objective", "weight") != args.gpa_objective,
                         config.get("gpa_svd_driver", "gesvdj") != args.gpa_svd_driver,
                         config.get("gpa_polar_backend", "svd") != args.gpa_polar_backend))) or
                     (args.alignment == "butterfly" and not
@@ -1532,6 +1559,7 @@ def main(argv=None):
                  config.get("alignment_block_size") != args.alignment_block_size) or
                 (args.alignment is True and any((
                     config.get("gpa_solver", "legacy") != args.gpa_solver,
+                    config.get("gpa_objective", "weight") != args.gpa_objective,
                     config.get("gpa_svd_driver", "gesvdj") != args.gpa_svd_driver,
                     config.get("gpa_polar_backend", "svd") != args.gpa_polar_backend))) or
                 (args.alignment == "butterfly" and not
@@ -1588,7 +1616,8 @@ def main(argv=None):
         if args.alignment is True:
             common += ["--alignment", "True", "--alignment_block_size", str(args.alignment_block_size)]
             common += ["--gpa-solver", args.gpa_solver, "--gpa-svd-driver", args.gpa_svd_driver,
-                       "--gpa-polar-backend", args.gpa_polar_backend]
+                       "--gpa-polar-backend", args.gpa_polar_backend,
+                       "--gpa-objective", args.gpa_objective]
             if args.gpa_cache_dir:
                 common += ["--gpa-cache-dir", str(args.gpa_cache_dir)]
             if args.offline_gpa:
@@ -1657,6 +1686,9 @@ def main(argv=None):
             print(f"[eval] compatible result reused: {eval_result_path(args, args.case, rank)}",
                   flush=True)
             return
+    if args.gpa_only and args.gpa_objective == "activation-simple":
+        if not cache_complete(args, select(args.layers, args.model_spec["num_layers"])):
+            raise FileNotFoundError("compatible calibration covariance shards are required for activation-simple GPA-only")
     if args.mode == "compress" and not args.gpa_only:
         if not cache_complete(args, select(args.layers, args.model_spec["num_layers"])):
             raise FileNotFoundError("compatible calibration and held-out covariance shards are required")

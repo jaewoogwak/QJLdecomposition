@@ -21,7 +21,7 @@ from .activation_alignment import (AlignedBundledBaseExpert, block_gpa,
                                    right_rotate, rotate_rows, rotate_covariance,
                                    similarity_metrics,
                                    rotation_metrics, original_space_metrics,
-                                   spectrum_retention)
+                                   spectrum_retention, gpa_center_metrics)
 from .activation_butterfly import (fit_joint_butterfly, butterfly_diagnostics)
 from .base_bundle_model import BundledBaseExpert, LowRankCorrection
 from .codebook_model import bank_for
@@ -506,7 +506,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             factor["E"][rank]["projections"][key] = {}
         for group_id, members in enumerate(groups):
             started = time.perf_counter()
-            entries = ([] if gpa_only else
+            entries = ([] if gpa_only and config.get("gpa_objective", "weight") == "weight" else
                        [calibration["experts"].get(i, {}).get(key) for i in members])
             w = [weights[i].float() for i in members]
             members_sign = [signs[i] for i in members]
@@ -549,6 +549,13 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         alignment_history[f"{layer}/{key}/{group_id}"] = history
                 else:
                     gpa_started = stage_start()
+                    gpa_wall_started = time.perf_counter()
+                    objective = config.get("gpa_objective", "weight")
+                    if objective == "activation-simple" or not gpa_only:
+                        original_c = [(entry["covariance"].to(g.device).float()
+                                       if entry is not None and entry.get("count", 0)
+                                       else torch.eye(cols, device=g.device))
+                                      for entry in entries]
                     cache_dir = config.get("gpa_cache_dir")
                     cache_path = None
                     fingerprint = None
@@ -566,6 +573,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                      "gpa_svd_driver": config.get("gpa_svd_driver", "gesvdj"),
                                      "gpa_polar_backend": config.get("gpa_polar_backend", "svd"),
                                      "dtype": "float32", "iterations": 20, "tolerance": 1e-5}
+                        if objective != "weight":
+                            cache_key["gpa_objective"] = objective
                         fingerprint = hashlib.sha256(json.dumps(cache_key, sort_keys=True,
                             default=str).encode()).hexdigest()
                         cache_path = Path(cache_dir) / f"layer_{layer}_{key}_group_{group_id}_{fingerprint[:16]}.pt"
@@ -590,13 +599,23 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             solver=config.get("gpa_solver", "legacy"),
                             svd_driver=config.get("gpa_svd_driver", "gesvdj"),
                             polar_backend=config.get("gpa_polar_backend", "svd"),
-                            validation_scope=(layer, key))
+                            validation_scope=(layer, key), objective=objective,
+                            covariances=original_c)
+                        fit_metrics["gpa_fitting_wall_seconds"] = time.perf_counter() - gpa_wall_started
+                        fit_metrics["gpa_zero_token_fallback_count"] = sum(
+                            entry is None or not entry.get("count", 0) for entry in entries)
                         if cache_path is not None:
                             cache_path.parent.mkdir(parents=True, exist_ok=True)
                             temporary = cache_path.with_suffix(f".{os.getpid()}.tmp")
                             payload = {"fingerprint": fingerprint, "rotation": [
                                 q.cpu() if q is not None else None for q in rotation_fp32],
-                                "metrics": fit_metrics}
+                                "metrics": fit_metrics, "members": members,
+                                "gpa_objective": objective,
+                                "calibration_source": config.get("calibration_source"),
+                                "gpa_configuration": {field: config.get(field) for field in
+                                    ("group_size", "pairing", "pairing_seed", "projection_seed",
+                                     "qjl_d_factor", "alignment_block_size", "gpa_solver",
+                                     "gpa_svd_driver", "gpa_polar_backend")}}
                             if config.get("architecture"):
                                 payload["architecture"] = config["architecture"]
                             torch.save(payload, temporary)
@@ -605,7 +624,12 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     else:
                         rotation_fp32 = [q.to(g.device) if q is not None else None
                                          for q in cached_gpa["rotation"]]
-                        fit_metrics = {**cached_gpa["metrics"], "gpa_cache_hit": True}
+                        fit_metrics = {**cached_gpa["metrics"], "gpa_cache_hit": True,
+                                       "gpa_fitting_wall_seconds": 0.,
+                                       "gpa_cache_load_wall_seconds": time.perf_counter() - gpa_wall_started}
+                    history = fit_metrics.pop("alignment_iteration_history", None)
+                    if history is not None and alignment_history is not None:
+                        alignment_history[f"{layer}/{key}/{group_id}"] = history
                     stage_end("gpa_fitting_seconds", gpa_started)
                 if gpa_only:
                     if progress is not None:
@@ -614,14 +638,18 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 align_metrics.update(fit_metrics)
                 diagnostics_started = stage_start()
                 original_w = w
-                original_c = [(entry["covariance"].to(g.device).float() if entry is not None and
-                               entry.get("count", 0) else torch.eye(cols, device=g.device))
-                              for entry in entries]
+                if original_c is None:
+                    original_c = [(entry["covariance"].to(g.device).float() if entry is not None and
+                                   entry.get("count", 0) else torch.eye(cols, device=g.device))
+                                  for entry in entries]
                 held_entries_for_alignment = ([heldout["experts"].get(i, {}).get(key) for i in members]
                                               if heldout is not None else [None] * len(members))
                 original_held_c = [(entry["covariance"].to(g.device).float() if entry is not None and
                                     entry.get("count", 0) else None)
                                    for entry in held_entries_for_alignment]
+                if not is_butterfly:
+                    align_metrics.update(gpa_center_metrics(original_w, rotation_fp32,
+                                                           original_c, original_held_c))
                 # Fit the rotation in FP32, then use the actually stored BF16
                 # blocks for compression and inference. This exposes the
                 # quantization error instead of hiding it in aligned metrics.
@@ -906,6 +934,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "residual_activation_ratio": math.sqrt(base_losses[base_case][local]),
                                         "svd_energy": energy,
                                         "theoretical_tail_error": math.sqrt(max(0., 1. - energy)),
+                                        "activation_svd_absolute_tail_error_fro": math.sqrt(
+                                            max(0., source_energies[(case, local)] * (1. - energy))),
                                         "spectrum_file": (f"spectrum_layer_{layer}.npz:{key}_{expert_id}_{case}"
                                                           if full_diagnostics else None),
                                         "spectrum_source_energy": source_energies[(case, local)],
@@ -1134,6 +1164,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "base_activation_loss": base_loss,
                                         "residual_activation_ratio": math.sqrt(base_loss),
                                         "theoretical_tail_error": math.sqrt(max(0., 1. - energy)),
+                                        "activation_svd_absolute_tail_error_fro": math.sqrt(
+                                            max(0., source_energy * (1. - energy))),
                                         "spectrum_file": (f"spectrum_layer_{layer}.npz:{key}_{expert_id}_E_r{rank}"
                                                           if spectrum_mode != "none" else None),
                                         "spectrum_source_energy": source_energy,

@@ -906,6 +906,95 @@ CACHE=results/olmoe/instruct/shared_cache
 diagnostics and the existing task/rank controls have the same meaning as in
 Qwen experiments. Use a different output directory for each option set.
 
+### Simple activation-aware block GPA
+
+`--gpa-objective activation-simple` changes only the FP32 GPA fit. The default
+`weight` keeps the existing cache fingerprint, checkpoint manifest, and GPA
+solver behavior. For each expert, the new fit row-normalizes the weight `Z`,
+uses its existing calibration covariance `C`, and forms each block's polar
+cross matrix from the corresponding diagonal block of `C Zᵀ M`. Computing
+`Z C` first retains contributions from covariance terms between blocks. All
+blocks use the same center from the previous iteration; the first expert is
+the identity anchor. The last partial block has identity padding. After GPA,
+Case E still rotates weights and covariance, bundles, refines bits, and fits
+the residual using the existing code. Held-out covariance is used only for
+diagnostics. This objective currently requires `--alignment True`,
+`--gpa-solver legacy`, and `--gpa-polar-backend svd`; it accepts the existing
+SVD driver setting. Zero-token and all-zero covariance experts use identity
+covariance and report the fallback in GPA metrics.
+
+Run Qwen with a separate GPA cache and output directory:
+
+```bash
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path ~/models/Qwen1.5-MoE-A2.7B-Chat \
+  --mode sweep --layers all --cases E --group-size 3 --pairing similarity \
+  --qjl-d-factor 2 --rank 256 --svd-method exact \
+  --alignment True --alignment-block-size 256 \
+  --gpa-objective activation-simple --diagnostics minimal \
+  --task arc_easy,arc_challenge --backend triton \
+  --cache-dir results/activation_bundle/shared_cache \
+  --gpa-cache-dir results/gpa_cache/block256_activation_simple \
+  --output-dir results/activation_bundle/casee_activation_simple_r256 --resume
+```
+
+Run OLMoE through the same pipeline, using a model-specific cache:
+
+```bash
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path ~/models/OLMoE-1B-7B-0125-Instruct \
+  --mode sweep --layers all --cases E --group-size 4 --pairing similarity \
+  --qjl-d-factor 2 --rank 256 --svd-method exact \
+  --alignment True --alignment-block-size 256 \
+  --gpa-objective activation-simple --diagnostics minimal \
+  --task arc_easy,arc_challenge --backend triton \
+  --cache-dir results/olmoe/instruct/shared_cache \
+  --gpa-cache-dir results/olmoe/instruct/gpa_activation_simple \
+  --output-dir results/olmoe/instruct/casee_activation_simple_r256 --resume
+```
+
+To fit rotations only, first create a compatible calibration cache with the
+same model and `--mode calibrate`. Then run, for example, Qwen GPA-only:
+
+```bash
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path ~/models/Qwen1.5-MoE-A2.7B-Chat \
+  --mode compress --gpa-only --layers all --cases E \
+  --group-size 3 --pairing similarity --qjl-d-factor 2 \
+  --alignment True --alignment-block-size 256 \
+  --gpa-objective activation-simple \
+  --cache-dir results/activation_bundle/shared_cache \
+  --gpa-cache-dir results/gpa_cache/block256_activation_simple --resume
+```
+
+For a fair comparison, use the same model, grouping, seeds, calibration cache,
+rank, refinement, and evaluation settings for a `weight` run in its own GPA
+cache and output directory. Compare the saved FP32 rotations without refitting:
+
+```bash
+.venv/bin/python scripts/QJL/analyze_gpa_rotation_spectrum.py \
+  --gpa-cache-dir results/gpa_cache/block256_svd \
+  --compare-gpa-cache-dir results/gpa_cache/block256_activation_simple \
+  --calibration-cache-dir results/activation_bundle/shared_cache \
+  --checkpoint-dir results/activation_bundle/block256_svd_r256/checkpoint \
+  --output-dir results/gpa_spectrum/block256_weight_vs_activation_simple \
+  --layers all --projections gate,up,down \
+  --ranks 16,32,64,128,192,256
+```
+
+`--checkpoint-dir` supplies group membership for older weight GPA caches that
+do not store it. When comparing two compressed runs, add
+`--compare-checkpoint-dir` to check their manifests too. The analyzer writes
+per-block and layer/projection CSVs, anchor CSVs, covariance eigenvalue NPZ,
+raw/normalized `Q-I` spectra NPZ, and 300 dpi PNG/PDF plots. It reports
+rotation truncation error under calibration and held-out covariance separately.
+The compression output additionally records iteration history in
+`checkpoint/alignment_history_layer_*.json`, FP32 center losses in the per
+expert CSV, and theoretical absolute activation-aware residual SVD tail error
+in the ridge-regularized covariance geometry. Rotation
+spectrum or truncation error does not establish downstream accuracy; run the
+normal evaluation workflow for that measurement.
+
 ## Tests and attribution
 
 ```bash
