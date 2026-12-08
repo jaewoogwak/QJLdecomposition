@@ -12,10 +12,13 @@ import hashlib
 import math
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
 
+from .activation_calibration import get_execution_device
 from .base_bundle_analysis import optimized_scale
 from .activation_alignment import (AlignedBundledBaseExpert, block_gpa,
                                    right_rotate, rotate_rows, rotate_covariance,
@@ -35,6 +38,73 @@ CASE_E_SCALE_CONVENTION = "raw-sign-projection-v1"
 KEYS = ("gate", "up", "down")
 CASES = ("A", "B", "C", "D", "E")
 SQRT_PI_HALF = math.sqrt(math.pi / 2)
+
+
+def _hook_weight(module, name):
+    """Read a tensor from an Accelerate offload hook without loading its module."""
+    pending = [getattr(module, "_hf_hook", None)]
+    while pending:
+        hook = pending.pop()
+        if hook is None:
+            continue
+        weights_map = getattr(hook, "weights_map", None)
+        if weights_map is not None:
+            try:
+                return weights_map[name]
+            except KeyError:
+                pass
+        pending.extend(getattr(hook, "hooks", ()))
+    return None
+
+
+@lru_cache(maxsize=4)
+def _snapshot_index(source):
+    index = Path(source) / "model.safetensors.index.json"
+    return json.loads(index.read_text())["weight_map"] if index.is_file() else None
+
+
+def _snapshot_weight(source, name):
+    source = Path(source).expanduser()
+    index = _snapshot_index(str(source))
+    if index is not None and name not in index:
+        raise KeyError(f"model snapshot lacks {name}")
+    filename = index[name] if index is not None else "model.safetensors"
+    with safe_open(str(source / filename), framework="pt", device="cpu") as handle:
+        return handle.get_tensor(name)
+
+
+def materialize_expert_weight(block, layer, expert_id, key, config, device):
+    """Read one routed weight from GPU, an offload hook, or the model snapshot."""
+    attr = PROJECTIONS[key]
+    expert = block.experts[expert_id]
+    projection = getattr(expert, attr)
+    parameter = projection.weight.detach()
+    if not parameter.is_meta:
+        return parameter if parameter.device == device else parameter.to(device)
+    value = None
+    for module, name in ((projection, "weight"), (expert, f"{attr}.weight"),
+                         (block, f"experts.{expert_id}.{attr}.weight")):
+        value = _hook_weight(module, name)
+        if value is not None:
+            break
+    if value is None:
+        source = config.get("model_path")
+        if source is None:
+            raise RuntimeError(f"no backing tensor for meta weight: layer {layer}, "
+                               f"expert {expert_id}, {key}")
+        value = _snapshot_weight(source,
+            f"model.layers.{layer}.mlp.experts.{expert_id}.{attr}.weight")
+    if value.is_meta or value.shape != parameter.shape:
+        raise ValueError(f"invalid offloaded weight: layer {layer}, expert {expert_id}, {key}")
+    return value.to(device=device, dtype=parameter.dtype)
+
+
+def _execution_device(block):
+    try:
+        return get_execution_device(block)
+    except RuntimeError:
+        return (torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available()
+                else torch.device("cpu"))
 
 
 def validate_groups(groups, n_experts, group_size):
@@ -118,6 +188,11 @@ def make_groups(packed, d, group_size=2, pairing="similarity", seed=0):
 def _random_ties(shape, seed, device):
     generator = torch.Generator(device="cpu").manual_seed(seed)
     return torch.randint(0, 2, shape, generator=generator, dtype=torch.bool).to(device)
+
+
+def _weight_signs(weight, projection, row_chunk):
+    return torch.cat([(weight[start:start + row_chunk].float().to(projection.dtype) @
+                       projection >= 0) for start in range(0, weight.shape[0], row_chunk)])
 
 
 def vote(signs, seed, weights=None):
@@ -352,15 +427,22 @@ def analyze_offline_spectra(block, layer, calibration, config, banks, refined,
     """Analyze frozen Offline-only GPA bases after factor checkpoints are built."""
     row_index = {(row["projection"], row["expert"], row["rank"]): row
                  for row in records if row["case"] == "E"}
+    device = _execution_device(block)
     for key, attr in PROJECTIONS.items():
-        weights = [getattr(expert, attr).weight.detach().float()
-                   for expert in block.experts]
-        rows, cols = weights[0].shape
+        resident_weights = ([getattr(expert, attr).weight.detach().float()
+                             for expert in block.experts]
+                            if all(not getattr(expert, attr).weight.is_meta
+                                   for expert in block.experts) else None)
+        rows, cols = getattr(block.experts[0], attr).weight.shape
         bank = bank_for(banks, cols, config["qjl_d_factor"], config["projection_seed"])
-        projection = bank.get(cols, weights[0].device)
+        projection = bank.get(cols, resident_weights[0].device if resident_weights is not None
+                              else device)
         for rank, state in refined.items():
             part = state["projections"][key]
             for group_id, members in enumerate(part["groups"]):
+                weights = ({i: materialize_expert_weight(block, layer, i, key, config,
+                            device).float() for i in members} if resident_weights is None else
+                           {i: resident_weights[i] for i in members})
                 bits = unpack_signs(part["sketches"][group_id].to(projection.device),
                                     part["d"])
                 base = unscaled_base(bits, projection, qjl_correction=False)
@@ -393,6 +475,8 @@ def analyze_offline_spectra(block, layer, calibration, config, banks, refined,
                             row_index[(key, expert_id, rank)].update(
                                 _full_spectrum_metrics(values, total, prefix))
                             spectra[f"{key}_{expert_id}_{prefix}_r{rank}"] = values.cpu().numpy()
+                del weights
+        del resident_weights
 
 
 @torch.no_grad()
@@ -443,7 +527,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     original_root_cache = {}
     shared_g32 = None
     pending_events = []
-    cuda_timing = next(block.parameters()).is_cuda
+    execution_device = _execution_device(block)
+    cuda_timing = execution_device.type == "cuda"
 
     def stage_start():
         if profile is None:
@@ -477,14 +562,22 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 torch.cuda.empty_cache()
         encoding_started = stage_start()
         weights = [getattr(expert, attr).weight.detach() for expert in block.experts]
+        has_meta = any(weight.is_meta for weight in weights)
         rows, cols = weights[0].shape
         bank = bank_for(banks, cols, config["qjl_d_factor"], config["projection_seed"])
-        g = bank.get(cols, weights[0].device)
-        if shared_g32 is None:
+        device = execution_device if has_meta else weights[0].device
+        g = bank.get(cols, device)
+        if shared_g32 is None or shared_g32.device != g.device:
             shared_g32 = g.float()
         g32 = shared_g32
-        signs = [torch.cat([(w[start:start + config["row_chunk"]].float().to(g.dtype) @ g >= 0)
-                            for start in range(0, rows, config["row_chunk"])]) for w in weights]
+        if has_meta:
+            signs = []
+            for expert_id in range(n_experts):
+                weight = materialize_expert_weight(block, layer, expert_id, key, config, device)
+                signs.append(_weight_signs(weight, g, config["row_chunk"]).cpu())
+                del weight
+        else:
+            signs = [_weight_signs(weight, g, config["row_chunk"]) for weight in weights]
         packed = [pack_signs(h).cpu() for h in signs]
         groups = make_groups(packed, bank.d, k, config["pairing"],
                              config["pairing_seed"] + layer * 1009 + KEYS.index(key) * 9176)
@@ -508,8 +601,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             started = time.perf_counter()
             entries = ([] if gpa_only and config.get("gpa_objective", "weight") == "weight" else
                        [calibration["experts"].get(i, {}).get(key) for i in members])
-            w = [weights[i].float() for i in members]
-            members_sign = [signs[i] for i in members]
+            w = ([materialize_expert_weight(block, layer, i, key, config, device).float()
+                  for i in members] if has_meta else [weights[i].float() for i in members])
+            members_sign = ([signs[i].to(device) for i in members] if has_meta else
+                            [signs[i] for i in members])
             rotation = [None] * len(members)
             align_metrics = {}
             individual_alignment = [{} for _ in members]
@@ -634,6 +729,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 if gpa_only:
                     if progress is not None:
                         progress(layer, key, group_id, len(groups))
+                    if has_meta:
+                        del w, members_sign, rotation_fp32, original_c
                     continue
                 align_metrics.update(fit_metrics)
                 diagnostics_started = stage_start()
@@ -859,6 +956,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         row.update(individual_alignment[members.index(row["expert"])])
                 if progress is not None:
                     progress(layer, key, group_id, len(groups))
+                if has_meta:
+                    del w, members_sign, covariance_items, c, roots, cg, p
+                    del base_approx, residual, unscaled_by_case, e_base, e_residual
+                    del original_w, original_c, original_held_c, rotation_fp32
                 continue
             f = {case: [] for case in ("C", "D")}
             d_singular = {}
@@ -1215,10 +1316,19 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         row.update(individual_alignment[members.index(row["expert"])])
             if progress is not None:
                 progress(layer, key, group_id, len(groups))
+            if has_meta:
+                del w, members_sign, covariance_items, c, roots, cg, p
+                del base_approx, residual, unscaled_by_case, held_c
+                del denominators, held_denominators, s, scales
+                if alignment:
+                    del original_w, original_c, original_held_c, rotation_fp32
+                if "E" in config["cases"]:
+                    del e_base, e_residual, e_scales, e_factors, d_factors, proposal
         for case in parts:
             base[case]["projections"][key] = parts[case]
         for rank in ranks:
             refined[rank]["projections"][key] = parts_e[rank]
+        del weights, signs, packed
     for row in records:
         row["activation_relative_l2_error"] = math.sqrt(max(0., row["activation_loss"]))
         heldout_loss = row.get("heldout_activation_loss")
@@ -1251,7 +1361,7 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
                    (factor_state is not None and
                     bool(factor_state.get("offline_gpa", False)) != offline_gpa)):
         raise ValueError("Case E offline GPA checkpoint setting differs from manifest")
-    device = next(block.parameters()).device
+    device = _execution_device(block)
     n = len(block.experts)
     shared = {}
     for key in KEYS:

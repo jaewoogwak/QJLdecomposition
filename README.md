@@ -906,6 +906,13 @@ CACHE=results/olmoe/instruct/shared_cache
 diagnostics and the existing task/rank controls have the same meaning as in
 Qwen experiments. Use a different output directory for each option set.
 
+With Accelerate CPU offloading, compression reads meta expert weights from the
+hook's backing `weights_map` (or the original safetensors snapshot) and moves
+only the current projection or expert group to the execution device. Checkpoint
+loading installs compact experts on that execution device while keeping the
+original router, shared expert, and decoder hooks. A completed layer is still
+skipped by `--resume` without reading its offloaded weights.
+
 ### Simple activation-aware block GPA
 
 `--gpa-objective activation-simple` changes only the FP32 GPA fit. The default
