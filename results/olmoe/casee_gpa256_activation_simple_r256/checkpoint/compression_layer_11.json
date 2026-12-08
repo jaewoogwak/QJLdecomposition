@@ -1,0 +1,17 @@
+{
+  "layer": 11,
+  "wall_seconds": 183.2796896547079,
+  "total_compression_seconds": 183.2796896547079,
+  "compression_without_spectrum_seconds": 183.25485815946013,
+  "spectrum_analysis_seconds": 0.0,
+  "profile_enabled": false,
+  "stages": {},
+  "stages_exclusive": {},
+  "stage_time_basis": "CUDA events for GPU stages; wall clock for CPU stages",
+  "checkpoint_io_seconds": 0.5286841159686446,
+  "cpu_peak_rss_bytes": 6155763712,
+  "covariance_cache_bytes": 2684436582,
+  "gpu_peak_allocated_bytes": [
+    6910998016
+  ]
+}
