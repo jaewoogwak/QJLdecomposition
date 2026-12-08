@@ -68,6 +68,23 @@ def test_energy_and_identity_exception():
     assert np.array_equal(curve, np.zeros(4))
 
 
+def test_olmoe_cache_architecture_supplies_dimensions_and_expert_count(tmp_path):
+    cache, output = tmp_path / "cache", tmp_path / "output"
+    synthetic_cache(cache)
+    architecture = {"model_type": "olmoe", "num_layers": 1, "num_experts": 6,
+                    "projection_shapes": {"gate": [6, 8], "up": [6, 8], "down": [8, 6]}}
+    for path in cache.glob("*.pt"):
+        payload = torch.load(path, weights_only=False)
+        payload["architecture"] = architecture
+        torch.save(payload, path)
+    assert spectrum.cache_architecture(cache) == architecture
+    rows, _ = spectrum.analyze_cache(cache, output, [0], list(spectrum.PROJECTIONS),
+                                     [16, 32, 64, 128], device="cpu")
+    assert len(rows) == 24
+    assert {row["dimension"] for row in rows if row["block_type"] == "partial"} == {2}
+    assert spectrum.parse_selection("0", range(architecture["num_layers"])) == [0]
+
+
 def test_rejects_missing_duplicate_and_invalid_padding(tmp_path):
     cache = tmp_path / "cache"
     synthetic_cache(cache)

@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 import torch
 from transformers.models.qwen2_moe import Qwen2MoeConfig, Qwen2MoeModel
+from transformers.models.olmoe import OlmoeConfig, OlmoeModel
 
 from rescode.qjl.activation_calibration import collect_layerwise
 from rescode.qjl.activation_bundle_model import (
@@ -91,18 +92,21 @@ def timed(function, device):
     return value, time.perf_counter() - started
 
 
-def tiny_model(device):
-    config = Qwen2MoeConfig(vocab_size=256, hidden_size=48, intermediate_size=96,
-        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4,
-        num_experts=6, num_experts_per_tok=2, moe_intermediate_size=64,
-        shared_expert_intermediate_size=96, max_position_embeddings=128,
-        use_cache=False)
+def tiny_model(device, model_type="qwen2_moe"):
+    common = dict(vocab_size=256, hidden_size=48, intermediate_size=96,
+                  num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4,
+                  num_experts=6, num_experts_per_tok=2,
+                  max_position_embeddings=128, use_cache=False)
+    if model_type == "olmoe":
+        return OlmoeModel(OlmoeConfig(**common)).eval().to(device)
+    config = Qwen2MoeConfig(**common, moe_intermediate_size=64,
+                            shared_expert_intermediate_size=96)
     return Qwen2MoeModel(config).eval().to(device)
 
 
-def benchmark_calibration(device):
+def benchmark_calibration(device, model_type="qwen2_moe"):
     torch.manual_seed(314)
-    model = tiny_model(device)
+    model = tiny_model(device, model_type)
     batches = []
     for _ in range(3):
         ids = torch.randint(0, 256, (4, 48))
@@ -140,7 +144,7 @@ def benchmark_calibration(device):
     max_diff = 0.
     equal_counts = True
     for layer in (0, 1):
-        for expert in range(6):
+        for expert in range(len(model.layers[layer].mlp.experts)):
             for projection in ("gate", "down"):
                 old = ref_state[layer]["experts"][expert][projection]
                 new = new_state[layer]["experts"][expert][projection]
@@ -213,6 +217,7 @@ def benchmark_refinement(device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--model-type", choices=("qwen2_moe", "olmoe"), default="qwen2_moe")
     parser.add_argument("--output-dir", type=Path,
                         default=Path("results/activation_bundle/benchmark"))
     args = parser.parse_args()
@@ -220,7 +225,8 @@ def main():
                           else "cpu" if args.device == "auto" else args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable")
-    result = {"device": str(device), "calibration": benchmark_calibration(device),
+    result = {"device": str(device), "model_type": args.model_type,
+              "calibration": benchmark_calibration(device, args.model_type),
               "svd": benchmark_svd(device), "refinement": benchmark_refinement(device),
               "cpu_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024}
     args.output_dir.mkdir(parents=True, exist_ok=True)

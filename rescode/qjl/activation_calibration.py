@@ -1,4 +1,4 @@
-"""Layer-at-a-time routed covariance collection for Qwen2-MoE.
+"""Layer-at-a-time routed covariance collection for Qwen2-MoE and OLMoE.
 
 Only one decoder layer owns GPU covariance accumulators at a time. Hidden
 states are passed to the next layer from GPU, CPU, or disk storage; a resumed
@@ -17,10 +17,6 @@ from pathlib import Path
 
 import torch
 from tqdm import tqdm
-from transformers.modeling_attn_mask_utils import (
-    _prepare_4d_causal_attention_mask,
-    _prepare_4d_causal_attention_mask_for_sdpa,
-)
 
 FORMAT = "activation-routed-covariance-v2"
 
@@ -51,23 +47,13 @@ def token_batches(tokenizer, texts, batch_size=8, max_length=512, bucket=True):
 
 
 def layer_inputs(backbone, hidden, attention_mask):
-    """Mirror Qwen2MoeModel.forward's no-cache mask and position construction."""
-    batch_size, seq_length = hidden.shape[:2]
-    position_ids = torch.arange(seq_length, dtype=torch.long,
-                                device=hidden.device).unsqueeze(0)
-    mask = attention_mask.to(hidden.device)
-    implementation = backbone._attn_implementation
-    if implementation == "flash_attention_2":
-        mask = mask if bool((attention_mask == 0).any()) else None
-    elif implementation == "sdpa":
-        mask = _prepare_4d_causal_attention_mask_for_sdpa(
-            mask, (batch_size, seq_length), hidden, 0,
-            sliding_window=backbone.config.sliding_window)
-    else:
-        mask = _prepare_4d_causal_attention_mask(
-            mask, (batch_size, seq_length), hidden, 0,
-            sliding_window=backbone.config.sliding_window)
-    return mask, position_ids
+    """Mirror both installed Transformers backbones' no-cache decoder inputs."""
+    cache_position = torch.arange(hidden.shape[1], dtype=torch.long, device=hidden.device)
+    position_ids = cache_position.unsqueeze(0)
+    mask = backbone._update_causal_mask(attention_mask.to(hidden.device), hidden,
+                                        cache_position, None, False)
+    position_embeddings = backbone.rotary_emb(hidden, position_ids)
+    return mask, position_ids, cache_position, position_embeddings
 
 
 class RoutedLayerCovariance:
@@ -267,8 +253,8 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
                                   if isinstance(prior, Path) else prior)
                     device = next(layer.parameters()).device
                     hidden = hidden.to(device)
-                    attention_mask, position_ids = layer_inputs(backbone, hidden,
-                                                                 batch["attention_mask"])
+                    attention_mask, position_ids, cache_position, position_embeddings = (
+                        layer_inputs(backbone, hidden, batch["attention_mask"]))
                     if collector is not None:
                         collector.begin_batch(batch["attention_mask"])
                     if profile and device.type == "cuda":
@@ -277,7 +263,8 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
                     output = layer(hidden, attention_mask=attention_mask,
                                    position_ids=position_ids, past_key_value=None,
                                    output_attentions=False, output_router_logits=False,
-                                   use_cache=False)[0].detach()
+                                   use_cache=False, cache_position=cache_position,
+                                   position_embeddings=position_embeddings)[0].detach()
                     if profile and device.type == "cuda":
                         torch.cuda.synchronize(device)
                     forward_seconds += time.perf_counter() - started

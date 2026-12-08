@@ -32,6 +32,8 @@ DEFAULT_MODEL_PATH = Path("/home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat")
 DEFAULT_MODEL_REPO = "Qwen/Qwen1.5-MoE-A2.7B-Chat"
 # Match the model revision recorded in the existing Case E calibration manifest.
 DEFAULT_MODEL_REVISION = "ec052fda178e241c7c443468d2fa1db6618996be"
+OLMOE_REPOS = {"OLMoE-1B-7B-0125": "allenai/OLMoE-1B-7B-0125",
+               "OLMoE-1B-7B-0125-Instruct": "allenai/OLMoE-1B-7B-0125-Instruct"}
 
 
 def arguments(argv=None):
@@ -81,8 +83,7 @@ def arguments(argv=None):
 
 
 def _missing_snapshot_files(source: Path):
-    required = {"config.json", "tokenizer_config.json", "tokenizer.json",
-                "model.safetensors.index.json"}
+    required = {"config.json", "tokenizer_config.json", "tokenizer.json"}
     index = source / "model.safetensors.index.json"
     if index.is_file():
         try:
@@ -92,22 +93,27 @@ def _missing_snapshot_files(source: Path):
             required.update(weight_map.values())
         except (ValueError, KeyError, TypeError):
             return ["model.safetensors.index.json (invalid)"]
+    elif not (source / "model.safetensors").is_file():
+        required.add("model.safetensors.index.json or model.safetensors")
     return sorted(name for name in required if not (source / name).is_file() or
                   (source / name).stat().st_size == 0)
 
 
 def ensure_model_snapshot(source: Path):
-    """Fetch the pinned default Qwen snapshot if any required file is absent."""
+    """Validate a local snapshot and fetch known Qwen/OLMoE paths on demand."""
     source = Path(source).expanduser().absolute()
     missing = _missing_snapshot_files(source)
     if not missing:
         return source
-    if source != DEFAULT_MODEL_PATH:
+    repo = (DEFAULT_MODEL_REPO if source == DEFAULT_MODEL_PATH else
+            OLMOE_REPOS.get(source.name))
+    if repo is None:
         raise FileNotFoundError(f"model snapshot incomplete: {source}; missing {missing}")
     from huggingface_hub import snapshot_download
-    print(f"[model] downloading {DEFAULT_MODEL_REPO}@{DEFAULT_MODEL_REVISION} "
+    revision = DEFAULT_MODEL_REVISION if source == DEFAULT_MODEL_PATH else None
+    print(f"[model] downloading {repo}@{revision or 'main'} "
           f"to {source} (missing {len(missing)} files)", flush=True)
-    snapshot_download(repo_id=DEFAULT_MODEL_REPO, revision=DEFAULT_MODEL_REVISION,
+    snapshot_download(repo_id=repo, revision=revision,
                       local_dir=str(source),
                       allow_patterns=["*.safetensors", "*.json", "*.txt", "*.py"],
                       max_workers=4)

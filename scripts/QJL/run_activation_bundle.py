@@ -39,7 +39,9 @@ from rescode.qjl.exponent_model import PROJECTIONS
 from rescode.qjl.base_bundle_analysis import StreamingRoutedMoments
 from rescode.qjl.activation_calibration import (FORMAT as CALIBRATION_FORMAT,
                                                 collect_layerwise, token_batches)
-from run_base_bundling import (DEFAULT_MODEL_PATH, load_model, original_storage,
+from rescode.qjl.model_adapter import (model_spec_from_path, validate_model,
+                                      manifest_architecture)
+from run_base_bundling import (DEFAULT_MODEL_PATH, ensure_model_snapshot, load_model, original_storage,
                                save_csv, save_torch)
 
 DEFAULT_TASKS = "arc_easy,arc_challenge,hellaswag,winogrande"
@@ -50,7 +52,7 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=("calibrate", "compress", "eval", "sweep", "report", "alignment-study", "alignment-compare"), required=True)
     p.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
-    p.add_argument("--output-dir", type=Path, default=Path("results/activation_bundle/d2n_k2"))
+    p.add_argument("--output-dir", type=Path)
     p.add_argument("--checkpoint-dir", type=Path)
     p.add_argument("--cache-dir", type=Path)
     p.add_argument("--calibration-jsonl", type=Path)
@@ -124,6 +126,7 @@ def arguments(argv=None):
     args.alignment = {"false": False, "true": True,
                       "butterfly": "butterfly"}[args.alignment]
     args.offline_gpa = args.offline_gpa == "true"
+    args.spectrum_layers_explicit = "--spectrum-layers" in (argv if argv is not None else sys.argv[1:])
     if args.gpa_only and args.mode != "compress":
         p.error("--gpa-only requires --mode compress")
     if args.gpa_only and (args.alignment is not True or args.gpa_cache_dir is None):
@@ -186,16 +189,23 @@ def arguments(argv=None):
     args.ranks = sorted(set(args.ranks))
     if args.rank is None:
         args.rank = max(args.ranks)
-    if (args.group_size < 2 or 60 % args.group_size or args.qjl_d_factor <= 0 or
+    if (args.group_size < 2 or args.qjl_d_factor <= 0 or
             any(rank < 0 for rank in args.ranks) or args.rank < 0 or args.ridge <= 0 or
             args.row_chunk < 1 or args.refine_row_chunk < 0 or args.refine_block < 1 or
             args.svd_oversample < 0 or args.svd_niter < 0 or args.calibration_batch_size < 1 or
             args.refine_sweeps < 0 or args.calibration_size < 1 or args.heldout_size < 1 or
             args.eval_batch_size < 1 or args.eval_limit < 0):
         p.error("invalid dimension, group, rank, calibration, refinement, or evaluation option")
-    args.output_dir = args.output_dir.resolve()
+    model_name = args.model_path.expanduser().name
+    model_root = (Path("results/olmoe") / model_name if
+                  model_name in ("OLMoE-1B-7B-0125", "OLMoE-1B-7B-0125-Instruct") else None)
+    args.output_dir = (args.output_dir or
+                       (model_root / "activation_bundle" if model_root else
+                        Path("results/activation_bundle/d2n_k2"))).resolve()
     args.checkpoint_dir = (args.checkpoint_dir or args.output_dir / "checkpoint").resolve()
-    args.cache_dir = (args.cache_dir or Path("results/activation_bundle/shared_cache")).resolve()
+    args.cache_dir = (args.cache_dir or
+                      (model_root / "shared_cache" if model_root else
+                       Path("results/activation_bundle/shared_cache"))).resolve()
     args.gpa_cache_dir = args.gpa_cache_dir.resolve() if args.gpa_cache_dir else None
     return args
 
@@ -280,10 +290,15 @@ def _model_identity(path: Path):
     return identity
 
 
+def _architecture(args):
+    return manifest_architecture(getattr(args, "model_spec", {"model_type": "qwen2_moe"}))
+
+
 def _cache_source(args, layers):
     return {"format": CALIBRATION_FORMAT,
             "model_path": str(args.model_path.resolve()),
             "model_identity": _model_identity(args.model_path),
+            **_architecture(args),
             "layers": layers, "calibration_size": args.calibration_size,
             "heldout_size": args.heldout_size, "max_length": args.max_length,
             "calibration_batch_size": args.calibration_batch_size,
@@ -320,6 +335,8 @@ def cache_complete(args, layers):
     if old.get("format") == CALIBRATION_FORMAT:
         if old.get("model_identity") != wanted["model_identity"]:
             raise ValueError("model revision differs from covariance cache")
+        if old.get("architecture") != wanted.get("architecture"):
+            raise ValueError("model architecture differs from covariance cache")
     elif old.get("format") is not None:
         raise ValueError(f"unknown covariance cache format: {old['format']}")
     # Version-1 manifests lack a revision hash, but their source path and
@@ -423,6 +440,7 @@ def _config(args, layers):
     spectrum_default = ("full" if args.offline_gpa or args.diagnostics == "full" else "none")
     return {"format": FORMAT, "model_path": str(args.model_path.resolve()),
             "calibration_source": source,
+            **_architecture(args),
             "layers": layers, "qjl_d_factor": args.qjl_d_factor,
             "rank": max(args.ranks), "ranks": args.ranks,
             "group_size": args.group_size, "pairing": args.pairing,
@@ -1068,6 +1086,7 @@ def evaluation_signature(args, case, rank):
             "eval_batch_size": args.eval_batch_size, "backend": args.backend,
             "model_path": str(args.model_path.resolve()),
             "model_identity": _model_identity(args.model_path),
+            **_architecture(args),
             "checkpoint_dir": (str(args.checkpoint_dir) if case != "original" else None),
             "checkpoint_manifest_sha256": (_sha256(manifest) if case != "original" and
                                             manifest.exists() else None)}
@@ -1501,6 +1520,39 @@ def main(argv=None):
                 raise ValueError("report alignment flags do not match checkpoint manifest")
         report(args)
         return
+    if args.mode == "eval" and args.case != "original":
+        config = json.loads((args.checkpoint_dir / "manifest.json").read_text())
+        if (args.case == "E" and config.get("case_e_scale_convention") !=
+                CASE_E_SCALE_CONVENTION):
+            raise ValueError("Case E checkpoint uses the old QJL scaling convention; "
+                             "recompress into a new checkpoint directory")
+        if (config.get("alignment", False) != args.alignment or
+                config.get("offline_gpa", False) != args.offline_gpa or
+                (args.alignment is True and
+                 config.get("alignment_block_size") != args.alignment_block_size) or
+                (args.alignment is True and any((
+                    config.get("gpa_solver", "legacy") != args.gpa_solver,
+                    config.get("gpa_svd_driver", "gesvdj") != args.gpa_svd_driver,
+                    config.get("gpa_polar_backend", "svd") != args.gpa_polar_backend))) or
+                (args.alignment == "butterfly" and not
+                 _butterfly_flags_match(config, args))):
+            raise ValueError("evaluation alignment flags do not match checkpoint manifest")
+    args.model_path = ensure_model_snapshot(args.model_path)
+    args.model_spec = model_spec_from_path(args.model_path)
+    if not args.spectrum_layers_explicit:
+        n_layers = args.model_spec["num_layers"]
+        args.spectrum_layers = sorted({0, n_layers // 2, n_layers - 1})
+    if args.model_spec["num_experts"] % args.group_size:
+        raise ValueError(f"group size {args.group_size} does not divide "
+                         f"{args.model_spec['num_experts']} routed experts")
+    if args.mode == "eval" and args.case != "original":
+        if config.get("model_path") != str(args.model_path.resolve()):
+            raise ValueError("checkpoint model path differs from requested model")
+        source = config.get("calibration_source") or {}
+        if source.get("model_identity") is not None and source["model_identity"] != _model_identity(args.model_path):
+            raise ValueError("checkpoint model revision differs from requested model")
+        if config.get("architecture") != _architecture(args).get("architecture"):
+            raise ValueError("checkpoint model architecture differs from requested model")
     if args.mode == "sweep":
         cache_manifest = args.cache_dir / "calibration_manifest.json"
         if args.calibration_jsonl is None and cache_manifest.exists():
@@ -1510,12 +1562,13 @@ def main(argv=None):
                 args.calibration_jsonl, args.heldout_jsonl = paths
         if args.calibration_jsonl is None and not cache_manifest.exists():
             prepare_default_texts(args)
-        cache_ready = cache_complete(args, select(args.layers, 24))
+        cache_ready = cache_complete(args, select(args.layers, args.model_spec["num_layers"]))
         # Separate processes release all GPU allocations between cases.
         import subprocess
         common = [sys.executable, str(Path(__file__).resolve()), "--model-path", str(args.model_path),
                   "--output-dir", str(args.output_dir), "--checkpoint-dir", str(args.checkpoint_dir),
                   "--cache-dir", str(args.cache_dir), "--layers", args.layers,
+                  "--gpu-memory-fraction", str(args.gpu_memory_fraction),
                   "--qjl-d-factor", str(args.qjl_d_factor), "--group-size", str(args.group_size),
                   "--pairing", args.pairing, "--ranks", ",".join(map(str, args.ranks)),
                   "--projection-seed", str(args.projection_seed), "--pairing-seed", str(args.pairing_seed),
@@ -1593,26 +1646,9 @@ def main(argv=None):
                 args.calibration_jsonl, args.heldout_jsonl = paths
         if args.calibration_jsonl is None:
             prepare_default_texts(args)
-        if args.resume and cache_complete(args, select(args.layers, 24)):
+        if args.resume and cache_complete(args, select(args.layers, args.model_spec["num_layers"])):
             print("[calibrate] compatible covariance cache reused", flush=True)
             return
-    if args.mode == "eval" and args.case != "original":
-        config = json.loads((args.checkpoint_dir / "manifest.json").read_text())
-        if (args.case == "E" and config.get("case_e_scale_convention") !=
-                CASE_E_SCALE_CONVENTION):
-            raise ValueError("Case E checkpoint uses the old QJL scaling convention; "
-                             "recompress into a new checkpoint directory")
-        if (config.get("alignment", False) != args.alignment or
-                config.get("offline_gpa", False) != args.offline_gpa or
-                (args.alignment is True and
-                 config.get("alignment_block_size") != args.alignment_block_size) or
-                (args.alignment is True and any((
-                    config.get("gpa_solver", "legacy") != args.gpa_solver,
-                    config.get("gpa_svd_driver", "gesvdj") != args.gpa_svd_driver,
-                    config.get("gpa_polar_backend", "svd") != args.gpa_polar_backend))) or
-                (args.alignment == "butterfly" and not
-                 _butterfly_flags_match(config, args))):
-            raise ValueError("evaluation alignment flags do not match checkpoint manifest")
     if args.mode == "eval" and args.resume:
         rank = args.rank
         if args.case in ("C", "D", "E") and not args.explicit_rank:
@@ -1622,10 +1658,12 @@ def main(argv=None):
                   flush=True)
             return
     if args.mode == "compress" and not args.gpa_only:
-        if not cache_complete(args, select(args.layers, 24)):
+        if not cache_complete(args, select(args.layers, args.model_spec["num_layers"])):
             raise FileNotFoundError("compatible calibration and held-out covariance shards are required")
     model, tokenizer = load_model(args.model_path, args.gpu_memory_fraction)
-    layers = ([12] if args.mode in ("alignment-study", "alignment-compare") and args.layers == "all" else
+    validate_model(model)
+    layers = ([args.model_spec["num_layers"] // 2]
+              if args.mode in ("alignment-study", "alignment-compare") and args.layers == "all" else
               select(args.layers, len(model.model.layers)))
     if args.mode == "alignment-study":
         alignment_study(args, model, layers)

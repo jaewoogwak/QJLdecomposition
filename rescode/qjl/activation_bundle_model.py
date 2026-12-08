@@ -594,9 +594,12 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         if cache_path is not None:
                             cache_path.parent.mkdir(parents=True, exist_ok=True)
                             temporary = cache_path.with_suffix(f".{os.getpid()}.tmp")
-                            torch.save({"fingerprint": fingerprint, "rotation": [
+                            payload = {"fingerprint": fingerprint, "rotation": [
                                 q.cpu() if q is not None else None for q in rotation_fp32],
-                                "metrics": fit_metrics}, temporary)
+                                "metrics": fit_metrics}
+                            if config.get("architecture"):
+                                payload["architecture"] = config["architecture"]
+                            torch.save(payload, temporary)
                             os.replace(temporary, cache_path)
                         fit_metrics["gpa_cache_hit"] = False
                     else:
@@ -1272,6 +1275,10 @@ def load_checkpoint(model, checkpoint_dir, case, backend, rank=None):
     config = json.loads((checkpoint_dir / "manifest.json").read_text())
     if config.get("format") != FORMAT:
         raise ValueError("wrong checkpoint format")
+    if config.get("architecture"):
+        from rescode.qjl.model_adapter import validate_model
+        if validate_model(model) != config["architecture"]:
+            raise ValueError("checkpoint model architecture differs")
     ranks = config.get("ranks", [config["rank"]])
     if rank is None:
         rank = max(ranks)

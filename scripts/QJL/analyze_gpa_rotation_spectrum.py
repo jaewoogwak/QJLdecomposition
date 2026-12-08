@@ -7,8 +7,12 @@ import argparse
 import csv
 import math
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 
 import matplotlib
 matplotlib.use("Agg")
@@ -18,30 +22,39 @@ import torch
 
 
 PROJECTIONS = ("gate", "up", "down")
-INPUT_DIMS = {"gate": 2048, "up": 2048, "down": 1408}
-EXPECTED_LAYERS = tuple(range(24))
-EXPECTED_EXPERTS = 60
 CACHE_NAME = re.compile(r"layer_(\d+)_(gate|up|down)_group_(\d+)_([0-9a-f]{16})\.pt")
 COLORS = {"gate": "#1f77b4", "up": "#ff7f0e", "down": "#2ca02c"}
 
 
 def parse_selection(value: str, allowed=None):
     if value == "all":
-        return list(allowed if allowed is not None else EXPECTED_LAYERS)
+        if allowed is None:
+            raise ValueError("all requires model architecture or --model-path")
+        return list(allowed)
     parts = [part.strip() for part in value.split(",")]
     if not parts or any(not part for part in parts):
         raise ValueError("empty selection")
-    selected = [int(part) for part in parts] if allowed is None else parts
+    numeric = allowed is None or all(isinstance(item, int) for item in allowed)
+    selected = [int(part) for part in parts] if numeric else parts
     if len(set(selected)) != len(selected) or (allowed is not None and
                                                 any(part not in allowed for part in selected)):
         raise ValueError("duplicate or unknown selection")
-    if allowed is None and any(layer not in EXPECTED_LAYERS for layer in selected):
-        raise ValueError("layers must be in 0..23")
+    if allowed is None and any(layer < 0 for layer in selected):
+        raise ValueError("layer indices must be nonnegative")
     return selected
 
 
+def cache_architecture(cache_dir: Path):
+    files = sorted(path for path in cache_dir.glob("layer_*_group_*.pt")
+                   if not path.name.endswith("_refined.pt"))
+    if not files:
+        raise FileNotFoundError(f"no GPA cache files: {cache_dir}")
+    first = torch.load(files[0], map_location="cpu", weights_only=False)
+    return first.get("architecture") if isinstance(first, dict) else None
+
+
 def inventory(cache_dir: Path, layers: list[int], projections: list[str],
-              expected_experts: int = EXPECTED_EXPERTS):
+              expected_experts: int):
     if not cache_dir.is_dir():
         raise FileNotFoundError(f"GPA cache directory missing: {cache_dir}")
     files = defaultdict(list)
@@ -78,10 +91,13 @@ def inventory(cache_dir: Path, layers: list[int], projections: list[str],
 
 
 def checked_rotations(path: Path, prefix: str, group_size: int,
-                      input_dim: int, block_size: int | None = None):
+                      input_dim: int, block_size: int | None = None,
+                      architecture=None):
     payload = torch.load(path, map_location="cpu", weights_only=False)
-    if not isinstance(payload, dict) or set(payload) != {"fingerprint", "rotation", "metrics"}:
+    if not isinstance(payload, dict) or not {"fingerprint", "rotation", "metrics"} <= set(payload) or set(payload) - {"fingerprint", "rotation", "metrics", "architecture"}:
         raise ValueError(f"invalid GPA cache format: {path}")
+    if payload.get("architecture") != architecture:
+        raise ValueError(f"mixed GPA cache architecture: {path}")
     fingerprint = payload["fingerprint"]
     if (not isinstance(fingerprint, str) or len(fingerprint) != 64 or
             not re.fullmatch("[0-9a-f]{64}", fingerprint) or fingerprint[:16] != prefix or
@@ -199,8 +215,18 @@ def plot_results(rows, spectra, cumulative, layers, projections, plots):
 
 def analyze_cache(cache_dir: Path, output_dir: Path, layers: list[int],
                   projections: list[str], ranks: list[int], *,
-                  input_dims=INPUT_DIMS, expected_experts=EXPECTED_EXPERTS,
+                  input_dims=None, expected_experts=None,
                   device: str | None = None):
+    architecture = cache_architecture(cache_dir)
+    if architecture is not None:
+        dimensions = {key: shape[1] for key, shape in architecture["projection_shapes"].items()}
+        if input_dims is not None and input_dims != dimensions:
+            raise ValueError("input dimensions differ from GPA cache architecture")
+        if expected_experts is not None and expected_experts != architecture["num_experts"]:
+            raise ValueError("expert count differs from GPA cache architecture")
+        input_dims, expected_experts = dimensions, architecture["num_experts"]
+    if input_dims is None or expected_experts is None:
+        raise ValueError("legacy GPA cache requires --model-path for projection shapes and expert count")
     files, group_size = inventory(cache_dir, layers, projections, expected_experts)
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"output directory is not empty: {output_dir}")
@@ -211,7 +237,8 @@ def analyze_cache(cache_dir: Path, output_dir: Path, layers: list[int],
     block_size = None
     for (layer, projection, group), (path, prefix) in sorted(files.items()):
         rotations, block_size = checked_rotations(path, prefix, group_size,
-                                                  input_dims[projection], block_size)
+                                                  input_dims[projection], block_size,
+                                                  architecture)
         for slot, q in enumerate(rotations[1:], start=1):
             for block, matrix in enumerate(q):
                 remaining = input_dims[projection] - block * block_size
@@ -273,9 +300,16 @@ def main(argv=None):
     parser.add_argument("--layers", default="all")
     parser.add_argument("--projections", default="gate,up,down")
     parser.add_argument("--ranks", default="16,32,64,128")
+    parser.add_argument("--model-path", type=Path,
+                        help="model snapshot for legacy GPA caches without architecture metadata")
     args = parser.parse_args(argv)
     try:
-        layers = parse_selection(args.layers)
+        architecture = cache_architecture(args.gpa_cache_dir)
+        if architecture is None:
+            from rescode.qjl.model_adapter import model_spec_from_path
+            model_path = args.model_path or Path("/home/jaewoo/models/Qwen1.5-MoE-A2.7B-Chat")
+            architecture = model_spec_from_path(model_path)
+        layers = parse_selection(args.layers, range(architecture["num_layers"]))
         projections = parse_selection(args.projections, PROJECTIONS)
         ranks = [int(rank) for rank in args.ranks.split(",")]
         if not ranks or len(set(ranks)) != len(ranks) or any(rank < 1 for rank in ranks):
@@ -283,7 +317,10 @@ def main(argv=None):
     except ValueError as error:
         parser.error(str(error))
     rows, summary = analyze_cache(args.gpa_cache_dir, args.output_dir,
-                                  layers, projections, ranks)
+                                  layers, projections, ranks,
+                                  input_dims={key: shape[1] for key, shape in
+                                              architecture["projection_shapes"].items()},
+                                  expected_experts=architecture["num_experts"])
     print(f"[gpa-spectrum] analyzed {len(rows)} blocks; "
           f"saved {len(summary)} summary rows to {args.output_dir}")
 

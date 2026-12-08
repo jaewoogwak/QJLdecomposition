@@ -93,6 +93,7 @@ torch.cuda.synchronize()
 print(f"GPU check passed: {torch.cuda.get_device_name(0)}")
 PY
 
+if [[ "${RESCODE_SKIP_QWEN_DOWNLOAD:-0}" != "1" ]]; then
 "${env_dir}/bin/python" - "${model_path}" "${model_revision}" <<'PY'
 import json
 import pathlib
@@ -116,6 +117,7 @@ if missing:
     raise RuntimeError(f"Qwen model shards missing after download: {missing}")
 print(f"Qwen model ready: {model_path} (revision {revision}, {len(shards)} shards)")
 PY
+fi
 
 echo "ResCode environment ready: ${env_dir}"
 echo "Activate it with: source \"${env_dir}/bin/activate\""

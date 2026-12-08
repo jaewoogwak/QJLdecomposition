@@ -164,6 +164,10 @@ def test_gpa_only_cache_is_reused_by_case_e_compression(tmp_path, monkeypatch):
             raise AssertionError("compression work reached during GPA-only")
         for name in ("rotate_covariance", "svd_factors", "refine_group", "vote"):
             guard.setattr(bundle_module, name, forbidden)
+        guard.setattr(runner, "ensure_model_snapshot", lambda path: path)
+        guard.setattr(runner, "model_spec_from_path", lambda path:
+                      {"model_type": "qwen2_moe", "num_layers": 1, "num_experts": 6})
+        guard.setattr(runner, "validate_model", lambda model: None)
         guard.setattr(runner, "load_model", lambda *_args: (TinyModel(), None))
         runner.main(cli)
 

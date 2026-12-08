@@ -1,7 +1,8 @@
 # QJLdecomposition
 
 Standalone Git repository for QJL-based compression experiments on
-`Qwen/Qwen1.5-MoE-A2.7B-Chat`. The main implementation supports a packed
+`Qwen/Qwen1.5-MoE-A2.7B-Chat`; the activation bundle pipeline also supports
+both `allenai/OLMoE-1B-7B-0125` variants. The main implementation supports a packed
 2-bit codebook Base or a sign/exponent Base with a row-wise mantissa, plus a
 packed QJL residual for every routed expert's Gate, Up, and Down projections.
 
@@ -833,6 +834,77 @@ Existing Case E checkpoints use the old scale convention and must be kept in
 their original directory; new Case E runs need a new checkpoint directory.
 The covariance calibration cache is unchanged and can be reused. A–D and all
 other QJL formats retain their previous correction constant.
+
+## OLMoE activation bundle experiments
+
+The activation bundle CLI supports `allenai/OLMoE-1B-7B-0125` and
+`allenai/OLMoE-1B-7B-0125-Instruct` through the same compression,
+calibration and evaluation code as Qwen. Set `--model-path` to either local
+snapshot name under `~/models/`; a missing known snapshot is downloaded before
+compression or evaluation. The base and Instruct variants use separate cache
+and result directories by default. OLMoE has 64 routed experts, so group sizes
+2, 4 and 8 divide the expert count. `--layers all` uses the model config.
+No GPU-memory-dependent rank, layer, calibration or evaluation limits are
+applied. Set `RESCODE_SKIP_QWEN_DOWNLOAD=1 bash setup.sh` when creating an
+OLMoE-only environment; the model is then downloaded by the experiment CLI.
+
+```bash
+MODEL=~/models/OLMoE-1B-7B-0125-Instruct
+CACHE=results/olmoe/instruct/shared_cache
+
+# Original BF16 evaluation (no compression).
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path "$MODEL" --mode eval --case original --layers all \
+  --group-size 4 --task arc_easy,arc_challenge \
+  --output-dir results/olmoe/instruct/original
+
+# Case E without GPA: calibration -> compression -> evaluation -> report.
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path "$MODEL" --mode sweep --layers all --cases E \
+  --group-size 4 --qjl-d-factor 2 --rank 256 --alignment False \
+  --cache-dir "$CACHE" --output-dir results/olmoe/instruct/casee_r256 --resume
+
+# Case E with block GPA.
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path "$MODEL" --mode sweep --layers all --cases E \
+  --group-size 4 --qjl-d-factor 2 --rank 256 --alignment True \
+  --alignment-block-size 256 --diagnostics minimal \
+  --cache-dir "$CACHE" --gpa-cache-dir results/olmoe/instruct/gpa256 \
+  --output-dir results/olmoe/instruct/casee_gpa256_r256 --resume
+
+# Case E with Full GPA (2048 covers the widest routed input).
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path "$MODEL" --mode sweep --layers all --cases E \
+  --group-size 4 --qjl-d-factor 2 --rank 256 --alignment True \
+  --alignment-block-size 2048 --diagnostics minimal \
+  --cache-dir "$CACHE" --gpa-cache-dir results/olmoe/instruct/gpa_full \
+  --output-dir results/olmoe/instruct/casee_gpa_full_r256 --resume
+
+# Full GPA plus binary merging (rank 0; no residual inference).
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path "$MODEL" --mode sweep --layers all --cases E \
+  --group-size 4 --qjl-d-factor 2 --rank 0 --refine-sweeps 0 \
+  --alignment True --alignment-block-size 2048 --diagnostics minimal \
+  --cache-dir "$CACHE" --gpa-cache-dir results/olmoe/instruct/gpa_full \
+  --output-dir results/olmoe/instruct/casee_gpa_full_r0 --resume
+
+# GPA-only needs a compatible calibration manifest; calibrate once first.
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path "$MODEL" --mode calibrate --layers all --group-size 4 \
+  --cache-dir "$CACHE" --output-dir results/olmoe/instruct/gpa_only --resume
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --model-path "$MODEL" --mode compress --gpa-only --layers all --cases E \
+  --group-size 4 --alignment True --alignment-block-size 2048 \
+  --cache-dir "$CACHE" --gpa-cache-dir results/olmoe/instruct/gpa_full --resume
+.venv/bin/python scripts/QJL/analyze_gpa_rotation_spectrum.py \
+  --gpa-cache-dir results/olmoe/instruct/gpa_full \
+  --output-dir results/olmoe/instruct/gpa_spectrum \
+  --layers all --projections gate,up,down --ranks 16,32,64,128
+```
+
+`--gpa-solver`, `--gpa-polar-backend`, `--offline-gpa`, butterfly alignment,
+diagnostics and the existing task/rank controls have the same meaning as in
+Qwen experiments. Use a different output directory for each option set.
 
 ## Tests and attribution
 
