@@ -56,6 +56,34 @@ def layer_inputs(backbone, hidden, attention_mask):
     return mask, position_ids, cache_position, position_embeddings
 
 
+def get_execution_device(module):
+    hook = getattr(module, "_hf_hook", None)
+    hooks = [hook] if hook is not None else []
+
+    while hooks:
+        h = hooks.pop(0)
+        device = getattr(h, "execution_device", None)
+
+        if device is not None:
+            device = (
+                torch.device("cuda", device)
+                if isinstance(device, int)
+                else torch.device(device)
+            )
+            if device.type != "meta":
+                return device
+
+        hooks.extend(getattr(h, "hooks", ()))
+
+    for param in module.parameters():
+        if param.device.type != "meta":
+            return param.device
+
+    raise RuntimeError(
+        "Cannot resolve module execution device"
+    )
+
+
 class RoutedLayerCovariance:
     """GPU FP32 uncentered moments from actual routed expert inputs."""
 
@@ -77,11 +105,11 @@ class RoutedLayerCovariance:
                 self._input_hook(expert_id, "down")))
 
     def begin_batch(self, attention_mask):
-        self.mask = attention_mask.reshape(-1).to(
-            device=self.block.gate.weight.device, dtype=torch.bool)
+        self.mask = attention_mask.reshape(-1).bool()
         self.selected = None
 
     def _router_hook(self, _module, _inputs, logits):
+        self.mask = self.mask.to(logits.device)
         selected = torch.topk(torch.softmax(logits.float(), dim=-1),
                               self.block.top_k, dim=-1).indices
         if self.mask is None or self.mask.numel() != selected.shape[0]:
@@ -102,7 +130,7 @@ class RoutedLayerCovariance:
             x = inputs[0]
             if token.numel() != x.shape[0]:
                 raise RuntimeError("routed input order differs from router selection")
-            valid = self.mask[token]
+            valid = self.mask[token].to(x.device)
             x = x[valid].detach().float()
             if not x.numel():
                 return
@@ -245,13 +273,13 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
                     bar.set_description_str(f"[calibrate] {split} layer {layer_idx}", refresh=False)
                 for batch_id, batch in enumerate(split_batches):
                     if current[split] is None:
-                        embedding_device = backbone.embed_tokens.weight.device
+                        embedding_device = get_execution_device(backbone.embed_tokens)
                         hidden = backbone.embed_tokens(batch["input_ids"].to(embedding_device))
                     else:
                         prior = current[split][batch_id]
                         hidden = (torch.load(prior, map_location="cpu", weights_only=True)
                                   if isinstance(prior, Path) else prior)
-                    device = next(layer.parameters()).device
+                    device = get_execution_device(layer)
                     hidden = hidden.to(device)
                     attention_mask, position_ids, cache_position, position_embeddings = (
                         layer_inputs(backbone, hidden, batch["attention_mask"]))
