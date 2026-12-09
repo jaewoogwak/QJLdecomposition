@@ -1,0 +1,11 @@
+{
+  "config_digest": "835cf019c116251f514ded70566e4bc829c3cd526ca414f31dd2089a1e800e1f",
+  "files": {
+    "results/global_expert_alignment/olmoe_instruct_v2/checkpoints/gpa256/layer_4.pt": 731500954,
+    "results/global_expert_alignment/olmoe_instruct_v2/metrics/gpa256/layer_4/base.csv": 17833,
+    "results/global_expert_alignment/olmoe_instruct_v2/metrics/gpa256/layer_4/compression.csv": 32345,
+    "results/global_expert_alignment/olmoe_instruct_v2/metrics/gpa256/layer_4/ffn.csv": 7134,
+    "results/global_expert_alignment/olmoe_instruct_v2/metrics/gpa256/layer_4/storage.csv": 344,
+    "results/global_expert_alignment/olmoe_instruct_v2/residual_spectrum/gpa256/layer_4.npz": 380638
+  }
+}

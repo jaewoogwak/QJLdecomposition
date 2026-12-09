@@ -1,0 +1,88 @@
+|                 Tasks                  |Version|Filter|n-shot| Metric |Value |   |Stderr|
+|----------------------------------------|-------|------|-----:|--------|-----:|---|-----:|
+|mmlu                                    |N/A    |none  |     0|acc     |0.5085|±  |0.0040|
+|mmlu_humanities                         |N/A    |none  |     0|acc     |0.4680|±  |0.0069|
+|mmlu_formal_logic                       |      0|none  |     0|acc     |0.3333|±  |0.0422|
+|mmlu_high_school_european_history       |      0|none  |     0|acc     |0.7152|±  |0.0352|
+|mmlu_high_school_us_history             |      0|none  |     0|acc     |0.7304|±  |0.0311|
+|mmlu_high_school_world_history          |      0|none  |     0|acc     |0.7300|±  |0.0289|
+|mmlu_international_law                  |      0|none  |     0|acc     |0.6033|±  |0.0447|
+|mmlu_jurisprudence                      |      0|none  |     0|acc     |0.6296|±  |0.0467|
+|mmlu_logical_fallacies                  |      0|none  |     0|acc     |0.5644|±  |0.0390|
+|mmlu_moral_disputes                     |      0|none  |     0|acc     |0.5780|±  |0.0266|
+|mmlu_moral_scenarios                    |      0|none  |     0|acc     |0.2458|±  |0.0144|
+|mmlu_philosophy                         |      0|none  |     0|acc     |0.5949|±  |0.0279|
+|mmlu_prehistory                         |      0|none  |     0|acc     |0.5617|±  |0.0276|
+|mmlu_professional_law                   |      0|none  |     0|acc     |0.3742|±  |0.0124|
+|mmlu_world_religions                    |      0|none  |     0|acc     |0.7368|±  |0.0338|
+|mmlu_other                              |N/A    |none  |     0|acc     |0.5684|±  |0.0087|
+|mmlu_business_ethics                    |      0|none  |     0|acc     |0.4500|±  |0.0500|
+|mmlu_clinical_knowledge                 |      0|none  |     0|acc     |0.5660|±  |0.0305|
+|mmlu_college_medicine                   |      0|none  |     0|acc     |0.4624|±  |0.0380|
+|mmlu_global_facts                       |      0|none  |     0|acc     |0.3200|±  |0.0469|
+|mmlu_human_aging                        |      0|none  |     0|acc     |0.5695|±  |0.0332|
+|mmlu_management                         |      0|none  |     0|acc     |0.6602|±  |0.0469|
+|mmlu_marketing                          |      0|none  |     0|acc     |0.7521|±  |0.0283|
+|mmlu_medical_genetics                   |      0|none  |     0|acc     |0.5600|±  |0.0499|
+|mmlu_miscellaneous                      |      0|none  |     0|acc     |0.6705|±  |0.0168|
+|mmlu_nutrition                          |      0|none  |     0|acc     |0.5817|±  |0.0282|
+|mmlu_professional_accounting            |      0|none  |     0|acc     |0.3901|±  |0.0291|
+|mmlu_professional_medicine              |      0|none  |     0|acc     |0.5074|±  |0.0304|
+|mmlu_virology                           |      0|none  |     0|acc     |0.4880|±  |0.0389|
+|mmlu_social_sciences                    |N/A    |none  |     0|acc     |0.5944|±  |0.0087|
+|mmlu_econometrics                       |      0|none  |     0|acc     |0.3070|±  |0.0434|
+|mmlu_high_school_geography              |      0|none  |     0|acc     |0.6465|±  |0.0341|
+|mmlu_high_school_government_and_politics|      0|none  |     0|acc     |0.7202|±  |0.0324|
+|mmlu_high_school_macroeconomics         |      0|none  |     0|acc     |0.4872|±  |0.0253|
+|mmlu_high_school_microeconomics         |      0|none  |     0|acc     |0.5378|±  |0.0324|
+|mmlu_high_school_psychology             |      0|none  |     0|acc     |0.7028|±  |0.0196|
+|mmlu_human_sexuality                    |      0|none  |     0|acc     |0.5725|±  |0.0434|
+|mmlu_professional_psychology            |      0|none  |     0|acc     |0.5327|±  |0.0202|
+|mmlu_public_relations                   |      0|none  |     0|acc     |0.5273|±  |0.0478|
+|mmlu_security_studies                   |      0|none  |     0|acc     |0.5878|±  |0.0315|
+|mmlu_sociology                          |      0|none  |     0|acc     |0.7214|±  |0.0317|
+|mmlu_us_foreign_policy                  |      0|none  |     0|acc     |0.7800|±  |0.0416|
+|mmlu_stem                               |N/A    |none  |     0|acc     |0.4263|±  |0.0086|
+|mmlu_abstract_algebra                   |      0|none  |     0|acc     |0.2400|±  |0.0429|
+|mmlu_anatomy                            |      0|none  |     0|acc     |0.4889|±  |0.0432|
+|mmlu_astronomy                          |      0|none  |     0|acc     |0.5921|±  |0.0400|
+|mmlu_college_biology                    |      0|none  |     0|acc     |0.5625|±  |0.0415|
+|mmlu_college_chemistry                  |      0|none  |     0|acc     |0.4000|±  |0.0492|
+|mmlu_college_computer_science           |      0|none  |     0|acc     |0.4400|±  |0.0499|
+|mmlu_college_mathematics                |      0|none  |     0|acc     |0.2900|±  |0.0456|
+|mmlu_college_physics                    |      0|none  |     0|acc     |0.2941|±  |0.0453|
+|mmlu_computer_security                  |      0|none  |     0|acc     |0.6400|±  |0.0482|
+|mmlu_conceptual_physics                 |      0|none  |     0|acc     |0.4298|±  |0.0324|
+|mmlu_electrical_engineering             |      0|none  |     0|acc     |0.4483|±  |0.0414|
+|mmlu_elementary_mathematics             |      0|none  |     0|acc     |0.3466|±  |0.0245|
+|mmlu_high_school_biology                |      0|none  |     0|acc     |0.6161|±  |0.0277|
+|mmlu_high_school_chemistry              |      0|none  |     0|acc     |0.3990|±  |0.0345|
+|mmlu_high_school_computer_science       |      0|none  |     0|acc     |0.4200|±  |0.0496|
+|mmlu_high_school_mathematics            |      0|none  |     0|acc     |0.2852|±  |0.0275|
+|mmlu_high_school_physics                |      0|none  |     0|acc     |0.3907|±  |0.0398|
+|mmlu_high_school_statistics             |      0|none  |     0|acc     |0.3935|±  |0.0333|
+|mmlu_machine_learning                   |      0|none  |     0|acc     |0.3929|±  |0.0464|
+|hellaswag                               |      1|none  |     0|acc     |0.6021|±  |0.0049|
+|                                        |       |none  |     0|acc_norm|0.7869|±  |0.0041|
+
+|       Groups       |Version|Filter|n-shot|Metric|Value |   |Stderr|
+|--------------------|-------|------|-----:|------|-----:|---|-----:|
+|mmlu                |N/A    |none  |     0|acc   |0.5085|±  |0.0040|
+|mmlu_humanities     |N/A    |none  |     0|acc   |0.4680|±  |0.0069|
+|mmlu_other          |N/A    |none  |     0|acc   |0.5684|±  |0.0087|
+|mmlu_social_sciences|N/A    |none  |     0|acc   |0.5944|±  |0.0087|
+|mmlu_stem           |N/A    |none  |     0|acc   |0.4263|±  |0.0086|
+
+
+========================================================================
+Global expert alignment gpafull r256
+========================================================================
+|       Task        |  acc   | acc_norm |
+|-------------------|-------:|---------:|
+| hellaswag         | 0.6021 | 0.7869 |
+| mmlu              | 0.5085 |     -    |
+
+avg      = 0.5553      (mean of acc over all tasks)
+avg_norm = 0.6477      (mean of acc_norm; fallback to acc for ['mmlu'])
+avg_norm_strict = 0.7869  (mean of acc_norm over only tasks that report acc_norm: ['hellaswag'])
+========================================================================
