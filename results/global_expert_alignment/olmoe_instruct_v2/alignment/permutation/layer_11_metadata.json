@@ -1,0 +1,20 @@
+{
+  "device": "cuda",
+  "layer": 11,
+  "method": "permutation",
+  "projections": {
+    "down": {
+      "device": "cuda",
+      "seconds": null
+    },
+    "gate": {
+      "device": "cuda",
+      "seconds": null
+    },
+    "up": {
+      "device": "cuda",
+      "seconds": null
+    }
+  },
+  "seconds": 2.83900772400375
+}

@@ -1,0 +1,551 @@
+{
+  "device": "cuda",
+  "layer": 15,
+  "method": "gpafull",
+  "projections": {
+    "down": {
+      "cka_invariance_max_abs": 3.3851568859155634e-07,
+      "device": "cuda",
+      "gpa": {
+        "alignment_activation_loss": null,
+        "alignment_converged": false,
+        "alignment_gpa_loss": 0.5767094492912292,
+        "alignment_initial_objective": 0.9843438863754272,
+        "alignment_iteration_history": [
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 1,
+            "scope": "block",
+            "weight_alignment_loss": 1.3448305130004883
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 2,
+            "scope": "block",
+            "weight_alignment_loss": 1.3739233016967773
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 3,
+            "scope": "block",
+            "weight_alignment_loss": 1.385528326034546
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 4,
+            "scope": "block",
+            "weight_alignment_loss": 1.3923859596252441
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 5,
+            "scope": "block",
+            "weight_alignment_loss": 1.3968238830566406
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 6,
+            "scope": "block",
+            "weight_alignment_loss": 1.3998405933380127
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 7,
+            "scope": "block",
+            "weight_alignment_loss": 1.4019758701324463
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 8,
+            "scope": "block",
+            "weight_alignment_loss": 1.4035394191741943
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 9,
+            "scope": "block",
+            "weight_alignment_loss": 1.4047181606292725
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 10,
+            "scope": "block",
+            "weight_alignment_loss": 1.4056291580200195
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 11,
+            "scope": "block",
+            "weight_alignment_loss": 1.4063485860824585
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 12,
+            "scope": "block",
+            "weight_alignment_loss": 1.4069277048110962
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 13,
+            "scope": "block",
+            "weight_alignment_loss": 1.4074015617370605
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 14,
+            "scope": "block",
+            "weight_alignment_loss": 1.4077954292297363
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 15,
+            "scope": "block",
+            "weight_alignment_loss": 1.4081270694732666
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 16,
+            "scope": "block",
+            "weight_alignment_loss": 1.4084094762802124
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 17,
+            "scope": "block",
+            "weight_alignment_loss": 1.4086525440216064
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 18,
+            "scope": "block",
+            "weight_alignment_loss": 1.4088636636734009
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 19,
+            "scope": "block",
+            "weight_alignment_loss": 1.4090485572814941
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 20,
+            "scope": "block",
+            "weight_alignment_loss": 1.4092113971710205
+          }
+        ],
+        "alignment_iteration_profile": [
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 2980052992,
+            "iteration": 1,
+            "seconds": 4.354183279006975
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3252682752,
+            "iteration": 2,
+            "seconds": 4.437752981990343
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3252682752,
+            "iteration": 3,
+            "seconds": 4.46037397699547
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3252682752,
+            "iteration": 4,
+            "seconds": 4.4690648399991915
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 5,
+            "seconds": 4.4803946030006045
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 6,
+            "seconds": 4.492037887001061
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 7,
+            "seconds": 4.50027251400752
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 8,
+            "seconds": 4.50102174100175
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 9,
+            "seconds": 4.503765392000787
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 10,
+            "seconds": 4.506681507002213
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 11,
+            "seconds": 4.515230552002322
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 12,
+            "seconds": 4.512691134994384
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 13,
+            "seconds": 4.52213378099259
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 14,
+            "seconds": 4.517856532998849
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 15,
+            "seconds": 4.517810898003518
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 16,
+            "seconds": 4.521149729000172
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 17,
+            "seconds": 4.526753301004646
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 18,
+            "seconds": 4.524635724010295
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 19,
+            "seconds": 4.532928704007645
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 1644299264,
+            "gpu_peak_allocated_bytes": 2718041088,
+            "gpu_reserved_bytes": 3378511872,
+            "iteration": 20,
+            "seconds": 4.529841911993572
+          }
+        ],
+        "alignment_iterations": 20,
+        "alignment_objective_relative_change": 0.00020924600758617527,
+        "cuda_memory_after": {
+          "allocated_bytes": 8519680,
+          "free_bytes": 16371941376,
+          "reserved_bytes": 41943040
+        },
+        "cuda_memory_before": {
+          "allocated_bytes": 8519680,
+          "free_bytes": 16371941376,
+          "reserved_bytes": 41943040
+        },
+        "gpa_completion": "identity_or_full",
+        "gpa_expert_chunk_size": 8,
+        "gpa_hybrid_completion_svd_count": 0,
+        "gpa_hybrid_nonreduced_svd_count": 0,
+        "gpa_qdwh_fallback_count": 0,
+        "gpa_qdwh_fallback_reasons": {},
+        "gpa_solver_reasons": [
+          "legacy_requested"
+        ],
+        "gpa_solver_used": "legacy",
+        "gpa_svd_driver_used": "gesvd",
+        "gpu_peak_allocated_bytes": 2718041088,
+        "requested_device": "cuda"
+      },
+      "seconds": 90.10106944400468,
+      "singular_invariance_max_relative": 8.744481192479725e-07
+    },
+    "gate": {
+      "cka_invariance_max_abs": 8.119568469799887e-07,
+      "device": "cuda",
+      "gpa": {
+        "alignment_activation_loss": null,
+        "alignment_converged": true,
+        "alignment_gpa_loss": 0.18373918533325195,
+        "alignment_initial_objective": 0.9817051887512207,
+        "alignment_iteration_history": [
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 1,
+            "scope": "block",
+            "weight_alignment_loss": 1.7725926637649536
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 2,
+            "scope": "block",
+            "weight_alignment_loss": 1.7852981090545654
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 3,
+            "scope": "block",
+            "weight_alignment_loss": 1.7854745388031006
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 4,
+            "scope": "block",
+            "weight_alignment_loss": 1.785480260848999
+          }
+        ],
+        "alignment_iteration_profile": [
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 3254912000,
+            "gpu_peak_allocated_bytes": 4328653824,
+            "gpu_reserved_bytes": 4846518272,
+            "iteration": 1,
+            "seconds": 13.44485110900132
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 3254912000,
+            "gpu_peak_allocated_bytes": 4328653824,
+            "gpu_reserved_bytes": 4993318912,
+            "iteration": 2,
+            "seconds": 14.06111605699698
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 3254912000,
+            "gpu_peak_allocated_bytes": 4328653824,
+            "gpu_reserved_bytes": 4993318912,
+            "iteration": 3,
+            "seconds": 14.086328446996049
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 3254912000,
+            "gpu_peak_allocated_bytes": 4328653824,
+            "gpu_reserved_bytes": 4993318912,
+            "iteration": 4,
+            "seconds": 14.091569708005409
+          }
+        ],
+        "alignment_iterations": 4,
+        "alignment_objective_relative_change": 8.434279767655056e-06,
+        "cuda_memory_after": {
+          "allocated_bytes": 8519680,
+          "free_bytes": 16371941376,
+          "reserved_bytes": 41943040
+        },
+        "cuda_memory_before": {
+          "allocated_bytes": 8519680,
+          "free_bytes": 16371941376,
+          "reserved_bytes": 41943040
+        },
+        "gpa_completion": "identity_or_full",
+        "gpa_expert_chunk_size": 8,
+        "gpa_hybrid_completion_svd_count": 0,
+        "gpa_hybrid_nonreduced_svd_count": 0,
+        "gpa_qdwh_fallback_count": 0,
+        "gpa_qdwh_fallback_reasons": {},
+        "gpa_solver_reasons": [
+          "legacy_requested"
+        ],
+        "gpa_solver_used": "legacy",
+        "gpa_svd_driver_used": "gesvd",
+        "gpu_peak_allocated_bytes": 4328653824,
+        "requested_device": "cuda"
+      },
+      "seconds": 56.11330962200009,
+      "singular_invariance_max_relative": 9.2866542900083e-07
+    },
+    "up": {
+      "cka_invariance_max_abs": 8.311498852497934e-07,
+      "device": "cuda",
+      "gpa": {
+        "alignment_activation_loss": null,
+        "alignment_converged": true,
+        "alignment_gpa_loss": 0.1751493215560913,
+        "alignment_initial_objective": 0.9843504428863525,
+        "alignment_iteration_history": [
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 1,
+            "scope": "block",
+            "weight_alignment_loss": 1.7864599227905273
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 2,
+            "scope": "block",
+            "weight_alignment_loss": 1.7987483739852905
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 3,
+            "scope": "block",
+            "weight_alignment_loss": 1.7989048957824707
+          },
+          {
+            "activation_alignment_loss": null,
+            "block": 0,
+            "iteration": 4,
+            "scope": "block",
+            "weight_alignment_loss": 1.7989096641540527
+          }
+        ],
+        "alignment_iteration_profile": [
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 3254912000,
+            "gpu_peak_allocated_bytes": 4328653824,
+            "gpu_reserved_bytes": 4846518272,
+            "iteration": 1,
+            "seconds": 13.569857767011854
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 3254912000,
+            "gpu_peak_allocated_bytes": 4328653824,
+            "gpu_reserved_bytes": 4993318912,
+            "iteration": 2,
+            "seconds": 14.19684590298857
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 3254912000,
+            "gpu_peak_allocated_bytes": 4328653824,
+            "gpu_reserved_bytes": 4993318912,
+            "iteration": 3,
+            "seconds": 14.202741048007738
+          },
+          {
+            "block": 0,
+            "gpu_allocated_bytes": 3254912000,
+            "gpu_peak_allocated_bytes": 4328653824,
+            "gpu_reserved_bytes": 4993318912,
+            "iteration": 4,
+            "seconds": 14.18090888900042
+          }
+        ],
+        "alignment_iterations": 4,
+        "alignment_objective_relative_change": 7.827013473693237e-06,
+        "cuda_memory_after": {
+          "allocated_bytes": 8519680,
+          "free_bytes": 16371941376,
+          "reserved_bytes": 41943040
+        },
+        "cuda_memory_before": {
+          "allocated_bytes": 8519680,
+          "free_bytes": 16371941376,
+          "reserved_bytes": 41943040
+        },
+        "gpa_completion": "identity_or_full",
+        "gpa_expert_chunk_size": 8,
+        "gpa_hybrid_completion_svd_count": 0,
+        "gpa_hybrid_nonreduced_svd_count": 0,
+        "gpa_qdwh_fallback_count": 0,
+        "gpa_qdwh_fallback_reasons": {},
+        "gpa_solver_reasons": [
+          "legacy_requested"
+        ],
+        "gpa_solver_used": "legacy",
+        "gpa_svd_driver_used": "gesvd",
+        "gpu_peak_allocated_bytes": 4328653824,
+        "requested_device": "cuda"
+      },
+      "seconds": 56.74334640998859,
+      "singular_invariance_max_relative": 1.6937611917455797e-06
+    }
+  },
+  "seconds": 202.95772547599336
+}

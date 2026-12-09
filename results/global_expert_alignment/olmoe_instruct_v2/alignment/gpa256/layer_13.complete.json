@@ -1,0 +1,26 @@
+{
+  "config_digest": "835cf019c116251f514ded70566e4bc829c3cd526ca414f31dd2089a1e800e1f",
+  "files": {
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment/gpa256/layer_13.pt": 330355601,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment/gpa256/layer_13_metadata.json": 87059,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment/gpa256/layer_13_metrics.json": 4793,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/gpa256/layer_13/down/after/center_distances.csv": 4054,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/gpa256/layer_13/down/after/matrices.npz": 108441,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/gpa256/layer_13/down/after/metrics.json": 1533,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/gpa256/layer_13/gate/after/center_distances.csv": 4044,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/gpa256/layer_13/gate/after/matrices.npz": 106500,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/gpa256/layer_13/gate/after/metrics.json": 1534,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/gpa256/layer_13/up/after/center_distances.csv": 3911,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/gpa256/layer_13/up/after/matrices.npz": 106450,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/gpa256/layer_13/up/after/metrics.json": 1517,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/original/layer_13/down/before/center_distances.csv": 4248,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/original/layer_13/down/before/matrices.npz": 107652,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/original/layer_13/down/before/metrics.json": 1566,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/original/layer_13/gate/before/center_distances.csv": 4244,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/original/layer_13/gate/before/matrices.npz": 107689,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/original/layer_13/gate/before/metrics.json": 1562,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/original/layer_13/up/before/center_distances.csv": 4130,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/original/layer_13/up/before/matrices.npz": 107513,
+    "results/global_expert_alignment/olmoe_instruct_v2/alignment_matrices/original/layer_13/up/before/metrics.json": 1547
+  }
+}

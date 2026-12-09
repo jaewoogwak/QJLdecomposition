@@ -1,0 +1,92 @@
+[
+  {
+    "layer": 0,
+    "mean": -1.8643196104591948e-06,
+    "method": "original",
+    "metric": "cosine",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.0007522592879041177
+  },
+  {
+    "layer": 0,
+    "mean": 0.344496543207799,
+    "method": "original",
+    "metric": "cka",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.03963980551437053
+  },
+  {
+    "layer": 0,
+    "mean": 31.20094177938039,
+    "method": "original",
+    "metric": "frobenius",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.6800925235571856
+  },
+  {
+    "layer": 0,
+    "mean": 1.4145241180659782,
+    "method": "original",
+    "metric": "normalized_frobenius",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.0009958653484528272
+  },
+  {
+    "layer": 0,
+    "mean": 0.042839346138486965,
+    "method": "original",
+    "metric": "left_topk",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.01770456667867848
+  },
+  {
+    "layer": 0,
+    "mean": 0.030808341536035257,
+    "method": "original",
+    "metric": "right_topk",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.008721557087491404
+  },
+  {
+    "layer": 0,
+    "mean": 21.884017825126648,
+    "method": "original",
+    "metric": "distance_own_center",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.6566546312138392
+  },
+  {
+    "layer": 0,
+    "mean": 21.884017825126648,
+    "method": "original",
+    "metric": "distance_fixed_center",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.6566546312138392
+  },
+  {
+    "layer": 0,
+    "mean": 0.026377130299806595,
+    "method": "original",
+    "metric": "randomized_left_topk_absolute_error",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.0
+  },
+  {
+    "layer": 0,
+    "mean": 0.01471743918955326,
+    "method": "original",
+    "metric": "randomized_right_topk_absolute_error",
+    "projection": "down",
+    "stage": "before",
+    "std": 0.0
+  }
+]

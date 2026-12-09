@@ -1,0 +1,92 @@
+[
+  {
+    "layer": 0,
+    "mean": 0.010793914736075735,
+    "method": "original",
+    "metric": "cosine",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.009507577561324783
+  },
+  {
+    "layer": 0,
+    "mean": 0.445456614954548,
+    "method": "original",
+    "metric": "cka",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.059212841126484776
+  },
+  {
+    "layer": 0,
+    "mean": 31.33126492378204,
+    "method": "original",
+    "metric": "frobenius",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.5459363685768267
+  },
+  {
+    "layer": 0,
+    "mean": 1.4068433960134843,
+    "method": "original",
+    "metric": "normalized_frobenius",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.006848186174782032
+  },
+  {
+    "layer": 0,
+    "mean": 0.0454977337956532,
+    "method": "original",
+    "metric": "left_topk",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.008583509183583023
+  },
+  {
+    "layer": 0,
+    "mean": 0.09585116145991912,
+    "method": "original",
+    "metric": "right_topk",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.03634645516785485
+  },
+  {
+    "layer": 0,
+    "mean": 21.97684845328331,
+    "method": "original",
+    "metric": "distance_own_center",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.5385740502991461
+  },
+  {
+    "layer": 0,
+    "mean": 21.97684845328331,
+    "method": "original",
+    "metric": "distance_fixed_center",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.5385740502991461
+  },
+  {
+    "layer": 0,
+    "mean": 0.00196157768368721,
+    "method": "original",
+    "metric": "randomized_left_topk_absolute_error",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.0
+  },
+  {
+    "layer": 0,
+    "mean": 0.014242701232433319,
+    "method": "original",
+    "metric": "randomized_right_topk_absolute_error",
+    "projection": "gate",
+    "stage": "before",
+    "std": 0.0
+  }
+]

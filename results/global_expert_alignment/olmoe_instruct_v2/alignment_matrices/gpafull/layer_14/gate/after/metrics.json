@@ -1,0 +1,74 @@
+[
+  {
+    "layer": 14,
+    "mean": 0.804396701857404,
+    "method": "gpafull",
+    "metric": "cosine",
+    "projection": "gate",
+    "stage": "after",
+    "std": 0.021276639140447688
+  },
+  {
+    "layer": 14,
+    "mean": 0.4658314695645239,
+    "method": "gpafull",
+    "metric": "cka",
+    "projection": "gate",
+    "stage": "after",
+    "std": 0.05345390886582548
+  },
+  {
+    "layer": 14,
+    "mean": 16.137863643326494,
+    "method": "gpafull",
+    "metric": "frobenius",
+    "projection": "gate",
+    "stage": "after",
+    "std": 1.1926963305392488
+  },
+  {
+    "layer": 14,
+    "mean": 0.6267274728298331,
+    "method": "gpafull",
+    "metric": "normalized_frobenius",
+    "projection": "gate",
+    "stage": "after",
+    "std": 0.033831245294264276
+  },
+  {
+    "layer": 14,
+    "mean": 0.058526166489288683,
+    "method": "gpafull",
+    "metric": "left_topk",
+    "projection": "gate",
+    "stage": "after",
+    "std": 0.007047067875935804
+  },
+  {
+    "layer": 14,
+    "mean": 0.07267320683846872,
+    "method": "gpafull",
+    "metric": "right_topk",
+    "projection": "gate",
+    "stage": "after",
+    "std": 0.006849934314643738
+  },
+  {
+    "layer": 14,
+    "mean": 11.292565554380417,
+    "method": "gpafull",
+    "metric": "distance_own_center",
+    "projection": "gate",
+    "stage": "after",
+    "std": 1.1618468596570148
+  },
+  {
+    "layer": 14,
+    "mean": 25.575181484222412,
+    "method": "gpafull",
+    "metric": "distance_fixed_center",
+    "projection": "gate",
+    "stage": "after",
+    "std": 0.9841511680870451
+  }
+]

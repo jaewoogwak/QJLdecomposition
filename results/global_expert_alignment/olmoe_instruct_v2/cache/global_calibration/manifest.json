@@ -1,0 +1,92 @@
+{
+  "source": {
+    "architecture": {
+      "activation": "silu",
+      "hidden_size": 2048,
+      "intermediate_size": 1024,
+      "model_type": "olmoe",
+      "norm_topk_prob": false,
+      "num_experts": 64,
+      "num_layers": 16,
+      "projection_shapes": {
+        "down": [
+          2048,
+          1024
+        ],
+        "gate": [
+          1024,
+          2048
+        ],
+        "up": [
+          1024,
+          2048
+        ]
+      },
+      "shared_expert": false,
+      "top_k": 8
+    },
+    "calibration_batch_size": 1,
+    "calibration_dataset": "allenai/c4/en",
+    "calibration_size": 32,
+    "format": "global-expert-alignment-v1",
+    "gpa_polar_backend": "svd",
+    "gpa_solver": "legacy",
+    "grouping": "all-expert-mean-output-euclidean-average",
+    "groups": 32,
+    "heldout_size": 8,
+    "layers": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "max_length": 2048,
+    "methods": [
+      "none",
+      "permutation",
+      "gpa256",
+      "gpafull"
+    ],
+    "model_identity": {
+      "config.json": "272998dd7ba4846dcc682f0b5a46144f4bcd9dde8e94d2f17bd8e5cf2f23d6ce",
+      "hub_revision": "b89a7c4bc24fb9e55ce2543c9458ce0ca5c4650e",
+      "model.safetensors.index.json": "0e2e1e0d8d357ac7af817cff28410c3dbad398f060c517a433e4076b2aae5579",
+      "weight_shards": [
+        {
+          "bytes": 4997744872,
+          "etag": "61874210ca7c360f43f8c622cecc12441083d40190eae3b56bc9d6e1c0a30c1e",
+          "name": "model-00001-of-00003.safetensors"
+        },
+        {
+          "bytes": 4997235176,
+          "etag": "c523a43b8a17269d5fab33395048a83633f4d1d89c1958570cea738e2bbe80c9",
+          "name": "model-00002-of-00003.safetensors"
+        },
+        {
+          "bytes": 3843741912,
+          "etag": "97ae01e3519c52e63a018bca96ab17a89c4cd5cab1c6d742efed0fa5c0e2bb17",
+          "name": "model-00003-of-00003.safetensors"
+        }
+      ]
+    },
+    "model_path": "/home/jaewoo/models/OLMoE-1B-7B-0125-Instruct",
+    "ranks": [
+      256
+    ],
+    "seed": 0,
+    "singular_top_k": 16
+  },
+  "stage": "calibration"
+}
