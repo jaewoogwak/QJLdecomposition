@@ -192,7 +192,7 @@ def _activation_simple_gpa(weights, covariances, block_size, max_iterations,
 def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
               tol=ALIGNMENT_TOL, solver="legacy", svd_driver="gesvdj",
               polar_backend="svd", validation_scope=None, *,
-              objective="weight", covariances=None):
+              objective="weight", covariances=None, progress=None):
     """Fit FP32 block GPA, using an identity-padded final partial block."""
     if len(weights) < 2 or block_size < 1 or max_iterations < 1 or tol < 0:
         raise ValueError("invalid alignment group, block size or iteration count")
@@ -352,6 +352,8 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
                                       "activation_alignment_loss": (None if block_activation_loss is None
                                                                    else float(block_activation_loss[j]))}
                                      for j in range(block_count))
+            if progress is not None:
+                progress(block_index, iteration + 1, block_count, max_iterations)
             if previous is not None:
                 relative_change = abs(previous - loss) / max(abs(previous), 1e-12)
                 if relative_change <= tol:

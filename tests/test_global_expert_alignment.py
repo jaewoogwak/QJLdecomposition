@@ -11,6 +11,7 @@ from transformers.models.qwen2_moe import Qwen2MoeConfig, Qwen2MoeForCausalLM
 from transformers.models.olmoe import OlmoeConfig, OlmoeForCausalLM
 
 from rescode.qjl.activation_alignment import right_rotate
+from rescode.qjl.activation_alignment import block_gpa
 from rescode.qjl.activation_calibration import collect_layerwise
 from rescode.qjl.activation_calibration import atomic_torch
 from rescode.qjl.activation_bundle_model import materialize_expert_weight
@@ -93,15 +94,62 @@ def test_gpa_invariance_and_full_rank_reconstruction():
         assert len(state["spectra"]["gate"]) == 3
 
 
+def test_gpa_progress_callback_keeps_solution():
+    pair = [z["gate"] for z in weights()[:2]]
+    calls = []
+    expected, _ = block_gpa(pair, 2, max_iterations=3)
+    actual, _ = block_gpa(pair, 2, max_iterations=3,
+        progress=lambda block, iteration, count, maximum: calls.append(
+            (block, iteration, count, maximum)))
+    assert calls and all(c[3] == 3 for c in calls)
+    torch.testing.assert_close(actual[1], expected[1])
+
+
 def test_similarity_cka_and_singular_invariant_under_right_rotation():
     original = weights()[:2]
-    q = torch.linalg.qr(torch.randn(4, 4))[0]
+    aligned, rotations, _ = align_layer(original, "gpa", block_size=2)
     before = similarity_metrics([z["gate"] for z in original], top_k=2)
-    after = similarity_metrics([original[0]["gate"] @ q,
-                                original[1]["gate"] @ q.T], top_k=2)
+    after = similarity_metrics([z["gate"] for z in aligned], top_k=2)
     assert np.isclose(before["cka"][0, 1], after["cka"][0, 1], atol=1e-5)
     assert np.isclose(before["left_topk"][0, 1], after["left_topk"][0, 1], atol=1e-5)
-    assert np.all(np.linalg.svd(original[0]["gate"].numpy(), compute_uv=False) >= 0)
+    for before_weight, after_weight in zip(original, aligned):
+        for key in PROJECTIONS:
+            torch.testing.assert_close(torch.linalg.svdvals(before_weight[key]),
+                                       torch.linalg.svdvals(after_weight[key]),
+                                       atol=1e-5, rtol=1e-5)
+
+
+def test_vectorized_pairwise_matches_direct_formula():
+    pair = [z["gate"] for z in weights()[:3]]
+    metrics = similarity_metrics(pair, top_k=2)
+    x, y = pair[:2]
+    xc, yc = x - x.mean(0), y - y.mean(0)
+    cosine = (x * y).sum() / (x.norm() * y.norm())
+    cka = (xc.T @ yc).square().sum() / ((xc.T @ xc).norm() * (yc.T @ yc).norm())
+    assert np.isclose(metrics["cosine"][0, 1], cosine)
+    assert np.isclose(metrics["cka"][0, 1], cka)
+    assert np.isclose(metrics["frobenius"][0, 1], (x - y).norm())
+    assert len(metrics["distance_fixed_center"]) == 3
+
+
+def test_representative_randomized_svd_check_and_cached_heatmaps(tmp_path):
+    torch.manual_seed(19)
+    left = torch.randn(16, 4)
+    right = torch.randn(4, 600)
+    pair = [left @ right, (left + .05 * torch.randn_like(left)) @ right]
+    args = SimpleNamespace(output_dir=tmp_path, resume=True, singular_top_k=4,
+                           heatmap_layers=[], exact_svd_check_layers=[0])
+    rows = runner._save_analysis(args, 0, "original", "gate", "before", pair,
+                                 sum(pair) / len(pair))
+    errors = [r["mean"] for r in rows if r["metric"] == "randomized_left_topk_absolute_error"]
+    assert len(errors) == 1 and errors[0] < .01
+    root = tmp_path / "alignment_matrices/original/layer_0/gate/before"
+    with np.load(root / "matrices.npz") as data:
+        assert data["distance_own_center"].shape == (2,)
+    args.heatmap_layers = [0]
+    assert runner._save_analysis(args, 0, "original", "gate", "before", pair,
+                                 sum(pair) / len(pair)) == rows
+    assert (root / "cka.png").is_file()
 
 
 def test_zero_frequency_and_rank_zero():
@@ -152,6 +200,55 @@ def test_manifest_resume_and_cache_fingerprint(tmp_path):
         runner.check_manifest(path, payload, resume=False)
     with pytest.raises(ValueError):
         runner.check_manifest(path, {**payload, "seed": 8}, resume=True)
+    args = SimpleNamespace(task="arc_easy", eval_limit=0, eval_batch_size=16)
+    signature = runner._eval_signature(args, payload, "gpa256", 64)
+    args.eval_limit = 3
+    assert signature != runner._eval_signature(args, payload, "gpa256", 64)
+    args.eval_limit = 0
+    args.eval_batch_size = 8
+    assert signature != runner._eval_signature(args, payload, "gpa256", 64)
+    args.eval_batch_size = 16
+    args.task = "arc_challenge"
+    assert signature != runner._eval_signature(args, payload, "gpa256", 64)
+
+
+def test_work_device_reports_cpu_fallback(capsys):
+    assert runner.work_device(10**20, stage="synthetic").type == "cpu"
+    assert "CPU fallback" in capsys.readouterr().out
+
+
+def test_observer_resume_replays_completed_hidden_when_observer_missing(tmp_path):
+    cfg_model = Qwen2MoeConfig(vocab_size=64, hidden_size=16, intermediate_size=24,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4,
+        num_experts=4, num_experts_per_tok=2, moe_intermediate_size=12,
+        shared_expert_intermediate_size=20, max_position_embeddings=64,
+        use_cache=False)
+    model = Qwen2MoeForCausalLM(cfg_model).eval()
+    root = tmp_path / "global_calibration"
+    batches = {split: [{"input_ids": torch.tensor([[1, 3, 4, 5]]),
+                        "attention_mask": torch.ones(1, 4, dtype=torch.long)}]
+               for split in ("calibration", "heldout")}
+    cfg = {"seed": 7}
+    observer = runner.OutputObserver(root, [0], 4, 4, False, cfg)
+    collect_layerwise(model.model, batches, [0], root / "covariance",
+        hidden_cache="disk", observer=observer, progress=lambda *x, **k: None)
+    observer.flush()
+    marker = root / "layer_0.complete.json"
+    assert runner.is_complete(marker, cfg)
+    marker.unlink()
+    (root / "layer_0.pt").unlink()
+    calls = []
+    hook = model.model.layers[0].mlp.register_forward_hook(
+        lambda *_: calls.append(1))
+    try:
+        resumed = runner.OutputObserver(root, [0], 4, 4, True, cfg)
+        collect_layerwise(model.model, batches, [0], root / "covariance",
+            hidden_cache="disk", resume=True, observer=resumed,
+            progress=lambda *x, **k: None)
+        resumed.flush()
+    finally:
+        hook.remove()
+    assert calls and runner.is_complete(marker, cfg)
 
 
 @pytest.mark.parametrize("kind", ["qwen", "olmoe"])
@@ -171,7 +268,8 @@ def test_synthetic_stage_resume_and_checkpoint(tmp_path, monkeypatch, kind):
     args = SimpleNamespace(output_dir=tmp_path,
         methods=["none", "permutation", "gpa256", "gpafull"],
         ranks=[0, 2], resume=True, expert_output_chunk=4, singular_top_k=2,
-        gpa_solver="legacy", gpa_polar_backend="svd")
+        gpa_solver="legacy", gpa_polar_backend="svd",
+        heatmap_layers=[], exact_svd_check_layers=[])
     cfg = {"format": runner.FORMAT, "model_path": str(tmp_path),
            "architecture": spec, "layers": [0], "groups": 2,
            "methods": args.methods, "ranks": args.ranks}
@@ -193,8 +291,24 @@ def test_synthetic_stage_resume_and_checkpoint(tmp_path, monkeypatch, kind):
                 expert(payload["samples"]["calibration"]).float().mean(0),
                 atol=1e-5, rtol=1e-5)
     runner.grouping(args, cfg)
-    monkeypatch.setattr(runner, "_save_analysis", lambda *x: [])
     runner.align(args, model, cfg)
+    metadata = __import__("json").loads((tmp_path / "alignment/gpa256/layer_0_metadata.json").read_text())
+    assert metadata["projections"]["gate"]["gpa"]["alignment_iterations"] >= 1
+    assert metadata["projections"]["gate"]["gpa"]["alignment_iteration_history"]
+    assert metadata["projections"]["gate"]["device"] in ("cpu", "cuda")
+    with np.load(tmp_path / "alignment_matrices/original/layer_0/gate/before/matrices.npz") as data:
+        assert len(data["distance_fixed_center"]) == 4
+    original_npz = tmp_path / "alignment_matrices/original/layer_0/gate/before/matrices.npz"
+    original_mtime = original_npz.stat().st_mtime_ns
+    alignment_count = len(runner.read_csv(tmp_path / "alignment_summary.csv"))
+    metadata_path = tmp_path / "alignment/gpa256/layer_0_metadata.json"
+    metadata_path.unlink()
+    runner.align(args, model, cfg)
+    assert original_npz.stat().st_mtime_ns == original_mtime
+    assert len(runner.read_csv(tmp_path / "alignment_summary.csv")) == alignment_count
+    (tmp_path / "alignment_summary.csv").unlink()
+    runner.align(args, model, cfg)
+    assert len(runner.read_csv(tmp_path / "alignment_summary.csv")) == alignment_count
     runner.compress(args, model, cfg)
     path = tmp_path / "checkpoints" / "gpa256" / "layer_0.pt"
     state = torch.load(path, weights_only=False)
@@ -204,8 +318,28 @@ def test_synthetic_stage_resume_and_checkpoint(tmp_path, monkeypatch, kind):
     runner.compress(args, model, cfg)
     assert path.stat().st_mtime_ns == first_mtime
     assert (tmp_path / "compression_summary.csv").exists()
+    rows_before = len(runner.read_csv(tmp_path / "compression_summary.csv"))
+    (tmp_path / "compression_summary.csv").unlink()
+    runner.compress(args, model, cfg)
+    assert len(runner.read_csv(tmp_path / "compression_summary.csv")) == rows_before
+    spectrum = tmp_path / "residual_spectrum/gpa256/layer_0.npz"
+    spectrum.unlink()
+    assert not runner.is_complete(path.with_suffix(".complete.json"), cfg)
+    runner.compress(args, model, cfg)
+    assert runner.is_complete(path.with_suffix(".complete.json"), cfg)
+    assert len(runner.read_csv(tmp_path / "compression_summary.csv")) == rows_before
+    for row in runner.read_csv(tmp_path / "compression_summary.csv"):
+        if int(row["rank"]) == 0:
+            base = next(r for r in runner.read_csv(tmp_path / "base_summary.csv")
+                        if r["method"] == row["method"] and r["layer"] == row["layer"] and
+                        r["projection"] == row["projection"] and r["expert"] == row["expert"])
+            assert float(base["base_weight_relative_l2_bf16"]) == float(row["final_weight_relative_l2_bf16"])
     runner.report(args, cfg)
     assert (tmp_path / "summary.csv").exists()
+    summary = runner.read_csv(tmp_path / "summary.csv")
+    assert any("alignment_before_cosine" in r and "all_energy_retention" in r for r in summary)
+    assert any(any(k.startswith("group_size_") for k in r) for r in summary)
+    assert "## Group-size means" in (tmp_path / "SUMMARY.md").read_text()
     model = model.to(torch.bfloat16)
     expected = deepcopy(model)
     block = expected.model.layers[0].mlp
@@ -244,7 +378,9 @@ def test_accelerate_offloaded_dense_install(tmp_path):
     assert next(block.experts[0].parameters()).is_meta
     w = materialize_expert_weight(block, 0, 0, "gate", {"model_path": None}, torch.device("cpu"))
     torch.testing.assert_close(w, state["bases"]["gate"][0])
-    atomic_torch(tmp_path / "checkpoints/none/layer_0.pt", state)
+    checkpoint = tmp_path / "checkpoints/none/layer_0.pt"
+    atomic_torch(checkpoint, state)
+    runner.mark_complete(checkpoint.with_suffix(".complete.json"), {"layers": [0]}, [checkpoint])
     runner.install_dense(model, SimpleNamespace(output_dir=tmp_path), {"layers": [0]}, "none", 0)
     with torch.no_grad():
         actual = model(tokens).logits.detach().cpu()

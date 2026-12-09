@@ -30,7 +30,7 @@ from rescode.qjl.activation_bundle_model import materialize_expert_weight
 from rescode.qjl.activation_calibration import (atomic_torch, collect_layerwise,
                                                 get_execution_device)
 from rescode.qjl.global_expert_alignment import (PROJECTIONS, compressed_expert_output,
-    decompose_group, expert_output, group_experts, neuron_permutation, permute_expert,
+    expert_output, group_experts, neuron_permutation,
     reconstruct_projection, similarity_metrics, storage_bytes, synchronize,
     weighted_base)
 from rescode.qjl.model_adapter import model_spec_from_path, validate_model
@@ -56,14 +56,6 @@ def save_csv(path, rows):
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader(); writer.writerows(rows)
     os.replace(tmp, path)
-
-
-def append_csv(path, rows):
-    previous = []
-    if path.exists():
-        with path.open(newline="") as f:
-            previous = list(csv.DictReader(f))
-    save_csv(path, previous + rows)
 
 
 def read_csv(path):
@@ -100,6 +92,12 @@ def args_parse(argv=None):
     p.add_argument("--eval-batch-size", type=int, default=16)
     p.add_argument("--eval-limit", type=int, default=0)
     p.add_argument("--gpu-memory-fraction", type=float, default=.94)
+    p.add_argument("--workspace-gpu-gib", type=float, default=6.0,
+                   help="GPU memory reserved for GPA/SVD during align/compress")
+    p.add_argument("--heatmap-layers", default="0",
+                   help="Layer IDs for PNG heatmaps, or all; NPZ is saved for every layer")
+    p.add_argument("--exact-svd-check-layers", default="0",
+                   help="Representative layers for randomized-versus-exact diagnostic check")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
     a = p.parse_args(argv)
@@ -110,7 +108,8 @@ def args_parse(argv=None):
             not a.ranks or min(a.ranks) < 0 or a.calibration_size < 1 or
             a.heldout_size < 1 or a.max_length < 1 or a.calibration_batch_size < 1 or
             a.expert_output_chunk < 1 or a.singular_top_k < 1 or a.eval_batch_size < 1 or
-            a.eval_limit < 0 or not 0 < a.gpu_memory_fraction <= 1):
+            a.eval_limit < 0 or a.workspace_gpu_gib < 0 or
+            not 0 < a.gpu_memory_fraction <= 1):
         p.error("invalid experiment settings")
     return a
 
@@ -140,6 +139,25 @@ def check_manifest(path, value, resume):
         atomic_json(path, value)
 
 
+def mark_complete(marker, cfg, paths):
+    if any(not path.is_file() for path in paths):
+        raise FileNotFoundError(f"stage artifact missing before completion: {marker}")
+    atomic_json(marker, {"config_digest": digest(cfg),
+                         "files": {str(p): p.stat().st_size for p in paths}})
+
+
+def is_complete(marker, cfg):
+    if not marker.is_file():
+        return False
+    try:
+        item = json.loads(marker.read_text())
+        return item["config_digest"] == digest(cfg) and all(
+            Path(name).is_file() and Path(name).stat().st_size == size
+            for name, size in item["files"].items())
+    except (ValueError, KeyError, TypeError, OSError):
+        return False
+
+
 def _packed_batches(tokens, batch_size):
     result = []
     for start in range(0, len(tokens), batch_size):
@@ -155,8 +173,11 @@ def prepare_tokens(a, tokenizer, cfg):
     source = {"model_identity": cfg["model_identity"], "dataset": "allenai/c4/en",
               "seed": a.seed, "calibration_size": a.calibration_size,
               "heldout_size": a.heldout_size, "max_length": a.max_length}
+    if path.exists() and not manifest.exists():
+        # A prior run stopped between the atomic tensor and manifest writes.
+        path.unlink()
     if path.exists():
-        if not manifest.exists() or json.loads(manifest.read_text()) != source:
+        if json.loads(manifest.read_text()) != source:
             raise ValueError("token cache fingerprint differs")
         payload = torch.load(path, map_location="cpu", weights_only=False)
     else:
@@ -188,10 +209,12 @@ def prepare_tokens(a, tokenizer, cfg):
 
 class OutputObserver:
     """All expert outputs on common MoE inputs; router top-k counts on valid tokens."""
-    def __init__(self, root, layers, n_experts, chunk, resume):
+    def __init__(self, root, layers, n_experts, chunk, resume, cfg=None):
         self.root, self.layers, self.n_experts, self.chunk = root, layers, n_experts, chunk
-        self.skip = {layer for layer in layers if resume and
-                     (root / f"layer_{layer}.pt").exists()}
+        self.cfg = cfg
+        self.skip = {layer for layer in layers if resume and (
+            is_complete(root / f"layer_{layer}.complete.json", cfg) if cfg is not None
+            else (root / f"layer_{layer}.pt").exists())}
         self.current = None
         self.sums = self.frequency = self.count = self.samples = None
         self.rows = []
@@ -208,6 +231,11 @@ class OutputObserver:
                        "mean_outputs": means.float(), "frequency": self.frequency.float(),
                        "calibration_tokens": self.count, "samples": self.samples}
             atomic_torch(self.root / f"layer_{self.current}.pt", payload)
+            if self.cfg is not None:
+                mark_complete(self.root / f"layer_{self.current}.complete.json",
+                    self.cfg, [self.root / f"layer_{self.current}.pt",
+                    self.root / "covariance" / f"calibration_layer_{self.current}.pt",
+                    self.root / "covariance" / f"heldout_layer_{self.current}.pt"])
             self.rows.append({"layer": self.current, "calibration_tokens": self.count,
                               "routed_assignments": int(self.frequency.sum()),
                               "zero_frequency_experts": int((self.frequency == 0).sum())})
@@ -252,7 +280,7 @@ def calibrate(a, model, tokenizer, cfg):
     root.mkdir(parents=True, exist_ok=True)
     check_manifest(root / "manifest.json", {"source": cfg, "stage": "calibration"}, a.resume)
     observer = OutputObserver(root, cfg["layers"], cfg["architecture"]["num_experts"],
-                              a.expert_output_chunk, a.resume)
+                              a.expert_output_chunk, a.resume, cfg)
     if len(observer.skip) == len(cfg["layers"]):
         if (not (a.output_dir / "calibration_summary.csv").exists() or
                 not (a.output_dir / "calibration_frequency.csv").exists()):
@@ -293,11 +321,28 @@ def read_weights(model, layer, key, cfg, device="cpu"):
             for i in range(len(block.experts))]
 
 
-def work_device(bytes_required):
+def work_device(bytes_required, *, stage="work"):
     if not torch.cuda.is_available():
+        print(f"[{stage}] CPU fallback: CUDA unavailable", flush=True)
         return torch.device("cpu")
     free, _ = torch.cuda.mem_get_info()
-    return torch.device("cuda") if free > max(bytes_required * 4, 2 * 1024**3) else torch.device("cpu")
+    threshold = int(bytes_required * 1.3 + 512 * 1024**2)
+    if free < threshold:
+        print(f"[{stage}] CPU fallback: free CUDA {free / 1024**3:.2f} GiB < "
+              f"estimated {threshold / 1024**3:.2f} GiB", flush=True)
+        return torch.device("cpu")
+    return torch.device("cuda")
+
+
+def model_load_fraction(a):
+    if not torch.cuda.is_available():
+        return a.gpu_memory_fraction
+    total = torch.cuda.get_device_properties(0).total_memory
+    reserve = a.workspace_gpu_gib * 1024**3
+    fraction = min(a.gpu_memory_fraction, max(.1, (total - reserve) / total))
+    print(f"[model] GPU fraction {fraction:.3f}; reserved workspace "
+          f"{a.workspace_gpu_gib:.1f} GiB", flush=True)
+    return fraction
 
 
 def _plot_matrices(path, matrices):
@@ -318,80 +363,262 @@ def _plot_matrices(path, matrices):
 def _save_analysis(a, layer, method, key, stage, weights, reference):
     out = a.output_dir / "alignment_matrices" / method / f"layer_{layer}" / key / stage
     out.mkdir(parents=True, exist_ok=True)
+    npz = out / "matrices.npz"
+    rows_path = out / "metrics.json"
+    if a.resume and npz.is_file() and rows_path.is_file():
+        cached_rows = json.loads(rows_path.read_text())
+        needs_exact = (layer in getattr(a, "exact_svd_check_layers", [0]) and
+                       len(weights) >= 2 and (method == "original" or method.startswith("gpa")) and
+                       not any(r["metric"] == "randomized_left_topk_absolute_error"
+                               for r in cached_rows))
+        if needs_exact:
+            exact = similarity_metrics(weights[:2], top_k=a.singular_top_k, exact_svd=True)
+            approx = similarity_metrics(weights[:2], top_k=a.singular_top_k)
+            for side in ("left_topk", "right_topk"):
+                cached_rows.append({"layer": layer, "method": method, "projection": key,
+                    "stage": stage, "metric": f"randomized_{side}_absolute_error",
+                    "mean": abs(float(exact[side][0, 1] - approx[side][0, 1])),
+                    "std": 0.0})
+            atomic_json(rows_path, cached_rows)
+        if not (out / "center_distances.csv").is_file():
+            with np.load(npz) as data:
+                save_csv(out / "center_distances.csv", [
+                    {"layer": layer, "method": method, "projection": key,
+                     "stage": stage, "expert": i,
+                     "distance_own_center": float(data["distance_own_center"][i]),
+                     "distance_fixed_center": float(data["distance_fixed_center"][i])}
+                    for i in range(len(weights))])
+        if layer in getattr(a, "heatmap_layers", [0]) and not all(
+            (out / f"{metric}.png").is_file() for metric in
+            ("cosine", "cka", "frobenius", "normalized_frobenius", "left_topk", "right_topk")):
+            with np.load(npz) as data:
+                _plot_matrices(out, {name: data[name] for name in data.files})
+        return cached_rows
     metrics = similarity_metrics(weights, reference, a.singular_top_k)
-    np.savez_compressed(out / "matrices.npz", **{k: v for k, v in metrics.items()
-                        if isinstance(v, np.ndarray)})
-    _plot_matrices(out, metrics)
+    temporary = out / f"matrices.tmp{os.getpid()}.npz"
+    np.savez_compressed(temporary, **metrics)
+    os.replace(temporary, npz)
+    if layer in getattr(a, "heatmap_layers", [0]):
+        _plot_matrices(out, metrics)
+    save_csv(out / "center_distances.csv", [
+        {"layer": layer, "method": method, "projection": key, "stage": stage,
+         "expert": i, "distance_own_center": float(metrics["distance_own_center"][i]),
+         "distance_fixed_center": float(metrics["distance_fixed_center"][i])}
+        for i in range(len(weights))])
     rows = []
     for metric, value in metrics.items():
-        values = value[np.triu_indices(len(weights), k=1)] if isinstance(value, np.ndarray) else value
+        values = value[np.triu_indices(len(weights), k=1)] if value.ndim == 2 else value
         rows.append({"layer": layer, "method": method, "projection": key,
                      "stage": stage, "metric": metric, "mean": float(np.mean(values)),
                      "std": float(np.std(values))})
+    if (layer in getattr(a, "exact_svd_check_layers", [0]) and len(weights) >= 2 and
+            (method == "original" or method.startswith("gpa"))):
+        exact = similarity_metrics(weights[:2], top_k=a.singular_top_k, exact_svd=True)
+        approx = similarity_metrics(weights[:2], top_k=a.singular_top_k)
+        for side in ("left_topk", "right_topk"):
+            rows.append({"layer": layer, "method": method, "projection": key,
+                         "stage": stage, "metric": f"randomized_{side}_absolute_error",
+                         "mean": abs(float(exact[side][0, 1] - approx[side][0, 1])),
+                         "std": 0.0})
+    atomic_json(rows_path, rows)
     return rows
 
 
+def _render_cached_heatmaps(directory):
+    names = ("cosine", "cka", "frobenius", "normalized_frobenius",
+             "left_topk", "right_topk")
+    if all((directory / f"{name}.png").is_file() for name in names):
+        return
+    with np.load(directory / "matrices.npz") as data:
+        _plot_matrices(directory, {name: data[name] for name in data.files})
+
+
+def _rebuild_alignment_summary(a, cfg):
+    rows = []
+    for layer in cfg["layers"]:
+        for key in PROJECTIONS:
+            original = (a.output_dir / "alignment_matrices" / "original" /
+                        f"layer_{layer}" / key / "before" / "metrics.json")
+            if original.is_file():
+                rows.extend(json.loads(original.read_text()))
+        for method in cfg["methods"]:
+            directory = a.output_dir / "alignment" / method
+            marker = directory / f"layer_{layer}.complete.json"
+            records = directory / f"layer_{layer}_metrics.json"
+            if is_complete(marker, cfg) and records.is_file():
+                rows.extend(json.loads(records.read_text()))
+    save_csv(a.output_dir / "alignment_summary.csv", rows)
+
+
+def _permutation_fit(originals, layer):
+    m = originals[0]["gate"].shape[0]
+    bytes_needed = sum(t.numel() * 4 for t in originals[0].values()) * 3 + m * m * 4
+    device = work_device(bytes_needed, stage=f"align layer {layer} permutation")
+    synchronize(device); started = time.perf_counter()
+    reference = {key: value.to(device) for key, value in originals[0].items()}
+    permutations = [torch.arange(m)]
+    for i in tqdm(range(1, len(originals)), desc=f"[permutation] layer {layer}",
+                  unit="expert", leave=False):
+        target = {key: value.to(device) for key, value in originals[i].items()}
+        permutations.append(neuron_permutation(reference, target, device=device))
+        del target
+    synchronize(device)
+    return permutations, time.perf_counter() - started, str(device)
+
+
+def _gpa_fit(original, a, method, layer, key):
+    size = 256 if method == "gpa256" else original[0].shape[1]
+    n = len(original)
+    count = (original[0].shape[1] + size - 1) // size
+    transform_bytes = n * count * size * size * 4
+    weight_bytes = sum(w.numel() * 4 for w in original)
+    device = work_device(weight_bytes * 2 + transform_bytes * 2,
+                         stage=f"align layer {layer} {key} {method}")
+    progress_bar = tqdm(total=count * 20, desc=f"[GPA] {layer} {key} {method}",
+                        unit="iteration", leave=False)
+    def progress(_block, _iteration, block_count, _maximum):
+        progress_bar.update(block_count)
+    try:
+        synchronize(device); started = time.perf_counter()
+        staged = [w.to(device) for w in original]
+        try:
+            q, metadata = block_gpa(staged, size, solver=a.gpa_solver,
+                                    polar_backend=a.gpa_polar_backend,
+                                    objective="weight", progress=progress)
+        except torch.cuda.OutOfMemoryError:
+            if device.type != "cuda":
+                raise
+            del staged
+            torch.cuda.empty_cache()
+            print(f"[align layer {layer} {key}] CPU fallback: CUDA OOM during GPA", flush=True)
+            device = torch.device("cpu")
+            staged = original
+            q, metadata = block_gpa(staged, size, solver=a.gpa_solver,
+                                    polar_backend=a.gpa_polar_backend,
+                                    objective="weight", progress=progress)
+        rotations = [None if qi is None else qi.cpu() for qi in q]
+        synchronize(device); seconds = time.perf_counter() - started
+        aligned = [right_rotate(w, qi).cpu() for w, qi in zip(staged, q)]
+        del staged, q
+    finally:
+        progress_bar.close()
+    return rotations, aligned, metadata, seconds, str(device)
+
+
 def align(a, model, cfg):
-    rows = read_csv(a.output_dir / "alignment_summary.csv") if a.resume else []
     for method in a.methods:
         for layer in tqdm(cfg["layers"], desc=f"[align] {method}", unit="layer"):
-            path = a.output_dir / "alignment" / method / f"layer_{layer}.pt"
-            if a.resume and path.exists():
+            directory = a.output_dir / "alignment" / method
+            path = directory / f"layer_{layer}.pt"
+            metadata_path = directory / f"layer_{layer}_metadata.json"
+            rows_path = directory / f"layer_{layer}_metrics.json"
+            marker = directory / f"layer_{layer}.complete.json"
+            if a.resume and is_complete(marker, cfg):
+                if layer in getattr(a, "heatmap_layers", [0]):
+                    for key in PROJECTIONS:
+                        _render_cached_heatmaps(a.output_dir / "alignment_matrices" /
+                            "original" / f"layer_{layer}" / key / "before")
+                        if method != "none":
+                            _render_cached_heatmaps(a.output_dir / "alignment_matrices" /
+                                method / f"layer_{layer}" / key / "after")
                 continue
-            transforms, seconds = {}, 0.0
+            rows, transforms, metadata = [], {}, {"projections": {}}
+            seconds = 0.0
             if method == "permutation":
-                originals = [{key: w for key, w in zip(PROJECTIONS, matrices)}
-                             for matrices in zip(*(read_weights(model, layer, key, cfg)
-                                                   for key in PROJECTIONS))]
-                synchronize("cuda" if torch.cuda.is_available() else "cpu")
-                started = time.perf_counter()
-                transforms["permutations"] = [torch.arange(originals[0]["gate"].shape[0])]
-                for i in range(1, len(originals)):
-                    transforms["permutations"].append(neuron_permutation(originals[0], originals[i]))
-                synchronize("cuda" if torch.cuda.is_available() else "cpu")
-                seconds = time.perf_counter() - started
-            for key in tqdm(PROJECTIONS, desc=f"[align] layer {layer} {method}", leave=False):
+                originals = [dict(zip(PROJECTIONS, matrices)) for matrices in zip(*(
+                    read_weights(model, layer, key, cfg) for key in PROJECTIONS))]
+                for key in PROJECTIONS:
+                    original = [item[key] for item in originals]
+                    fixed = sum(original) / len(original)
+                    _save_analysis(a, layer, "original", key, "before", original, fixed)
+                permutations, seconds, device_name = _permutation_fit(originals, layer)
+                transforms["permutations"] = permutations
+                metadata["device"] = device_name
+            for key in tqdm(PROJECTIONS, desc=f"[diagnostics] layer {layer} {method}",
+                            unit="projection", leave=False):
                 original = ([item[key] for item in originals] if method == "permutation"
                             else read_weights(model, layer, key, cfg))
-                fixed = torch.stack(original).mean(0)
-                rows.extend(_save_analysis(a, layer, method, key, "before", original, fixed))
+                fixed = sum(original) / len(original)
+                before = _save_analysis(a, layer, "original", key, "before", original, fixed)
                 if method == "none":
-                    aligned = original
-                elif method == "permutation":
-                    aligned = [w.index_select(0, p) if key != "down" else w.index_select(1, p)
+                    rows.extend({**row, "method": method, "stage": "after"} for row in before)
+                    metadata["projections"][key] = {"device": "none", "seconds": 0.0}
+                    continue
+                if method == "permutation":
+                    aligned = [w.index_select(0 if key != "down" else 1, p)
                                for w, p in zip(original, transforms["permutations"])]
+                    metadata["projections"][key] = {"device": device_name, "seconds": None}
                 else:
-                    device = work_device(sum(w.numel() * 4 for w in original))
-                    gpu = [w.to(device) for w in original]
-                    size = 256 if method == "gpa256" else gpu[0].shape[1]
-                    synchronize(device); started = time.perf_counter()
-                    q, _ = block_gpa(gpu, size, solver=a.gpa_solver,
-                                     polar_backend=a.gpa_polar_backend, objective="weight")
-                    synchronize(device); seconds += time.perf_counter() - started
-                    transforms[key] = [None if qi is None else qi.cpu() for qi in q]
-                    aligned = [right_rotate(w, qi).cpu() for w, qi in zip(gpu, q)]
-                    del gpu, q
-                    if device.type == "cuda":
-                        torch.cuda.empty_cache()
+                    rotations, aligned, gpa_metadata, elapsed, device_name = _gpa_fit(
+                        original, a, method, layer, key)
+                    transforms[key] = rotations
+                    seconds += elapsed
+                    metadata["projections"][key] = {"device": device_name,
+                                                     "seconds": elapsed, "gpa": gpa_metadata}
                 rows.extend(_save_analysis(a, layer, method, key, "after", aligned, fixed))
+                if method.startswith("gpa"):
+                    before_npz = (a.output_dir / "alignment_matrices" / "original" /
+                                  f"layer_{layer}" / key / "before" / "matrices.npz")
+                    after_npz = (a.output_dir / "alignment_matrices" / method /
+                                 f"layer_{layer}" / key / "after" / "matrices.npz")
+                    with np.load(before_npz) as before_data, np.load(after_npz) as after_data:
+                        gap = float(np.max(np.abs(before_data["cka"] - after_data["cka"])))
+                    chosen = ([1, len(original) - 1] if layer in getattr(
+                        a, "exact_svd_check_layers", [0]) and len(original) > 2 else [min(1, len(original) - 1)])
+                    singular_gap = 0.0
+                    for i in chosen:
+                        before_s = torch.linalg.svdvals(original[i])
+                        after_s = torch.linalg.svdvals(aligned[i])
+                        singular_gap = max(singular_gap, float(torch.linalg.vector_norm(
+                            before_s - after_s) / torch.linalg.vector_norm(before_s).clamp_min(1e-30)))
+                    metadata["projections"][key].update(
+                        cka_invariance_max_abs=gap, singular_invariance_max_relative=singular_gap)
+                    if gap > 1e-3 or singular_gap > 1e-3:
+                        raise RuntimeError(f"GPA invariance failed: layer {layer} {key}")
                 del original, aligned, fixed
-            transforms.update({"format": FORMAT, "layer": layer, "method": method,
-                               "seconds": seconds, "calibration_digest": digest(cfg)})
-            rows.append({"layer": layer, "method": method, "projection": "all",
-                         "stage": "alignment", "metric": "alignment_seconds",
-                         "mean": seconds, "std": 0.0})
-            atomic_torch(path, transforms)
-            save_csv(a.output_dir / "alignment_summary.csv", rows)
             if method == "permutation":
                 del originals
+            transforms.update({"format": FORMAT, "layer": layer, "method": method,
+                               "seconds": seconds, "calibration_digest": digest(cfg)})
+            devices = sorted({item["device"] for item in metadata["projections"].values()})
+            metadata.update({"layer": layer, "method": method, "seconds": seconds,
+                             "device": metadata.get("device", ",".join(devices))})
+            rows.append({"layer": layer, "method": method, "projection": "all",
+                         "stage": "alignment", "metric": "alignment_seconds",
+                         "mean": seconds, "std": 0.0,
+                         "execution_device": metadata["device"]})
+            atomic_torch(path, transforms)
+            atomic_json(metadata_path, metadata)
+            atomic_json(rows_path, rows)
+            required = [path, metadata_path, rows_path]
+            for key in PROJECTIONS:
+                before_dir = (a.output_dir / "alignment_matrices" / "original" /
+                              f"layer_{layer}" / key / "before")
+                required.extend([before_dir / "matrices.npz", before_dir / "metrics.json",
+                                 before_dir / "center_distances.csv"])
+                if method != "none":
+                    after_dir = (a.output_dir / "alignment_matrices" / method /
+                                 f"layer_{layer}" / key / "after")
+                    required.extend([after_dir / "matrices.npz", after_dir / "metrics.json",
+                                     after_dir / "center_distances.csv"])
+                if layer in getattr(a, "heatmap_layers", [0]):
+                    for name in ("cosine", "cka", "frobenius", "normalized_frobenius",
+                                 "left_topk", "right_topk"):
+                        required.append(before_dir / f"{name}.png")
+                        if method != "none":
+                            required.append(after_dir / f"{name}.png")
+            mark_complete(marker, cfg, required)
+            _rebuild_alignment_summary(a, cfg)
+            report(a, cfg)
             gc.collect()
-        if rows:
-            save_csv(a.output_dir / "alignment_summary.csv", rows)
+    _rebuild_alignment_summary(a, cfg)
+    report(a, cfg)
 
 
 def grouping(a, cfg):
     output = a.output_dir / "groups.json"
-    if output.exists() and a.resume:
+    marker = a.output_dir / "groups.complete.json"
+    if a.resume and is_complete(marker, cfg):
         return
     result, rows, statistics = {}, [], []
     source = a.output_dir / "cache" / "global_calibration"
@@ -413,23 +640,17 @@ def grouping(a, cfg):
     atomic_json(output, {"format": FORMAT, "calibration_digest": digest(cfg), "layers": result})
     save_csv(a.output_dir / "group_summary.csv", rows)
     save_csv(a.output_dir / "group_statistics.csv", statistics)
+    mark_complete(marker, cfg, [output, a.output_dir / "group_summary.csv",
+                                a.output_dir / "group_statistics.csv"])
 
 
 def _load_groups(a, cfg):
+    if not is_complete(a.output_dir / "groups.complete.json", cfg):
+        raise FileNotFoundError("grouping stage is incomplete; run --mode group")
     payload = json.loads((a.output_dir / "groups.json").read_text())
     if payload["calibration_digest"] != digest(cfg):
         raise ValueError("group cache fingerprint differs")
     return payload["layers"]
-
-
-def _aligned_weights(original, key, transform, method, device):
-    if method == "none":
-        return original
-    if method == "permutation":
-        return [w.index_select(0 if key != "down" else 1,
-                p.to(w.device)) for w, p in zip(original, transform["permutations"])]
-    return [right_rotate(w, q.to(device) if q is not None else None)
-            for w, q in zip(original, transform[key])]
 
 
 def _original_neuron_coordinates(weight, key, method, transform, expert):
@@ -454,6 +675,23 @@ def _output_error(original, estimated, cov):
     return float(torch.sqrt(numerator / denominator))
 
 
+def _rebuild_compression_summaries(a, cfg):
+    mapping = {"base.csv": "base_summary.csv",
+               "compression.csv": "compression_summary.csv",
+               "ffn.csv": "expert_ffn_summary.csv",
+               "storage.csv": "storage_summary.csv"}
+    for source_name, summary_name in mapping.items():
+        combined = []
+        for method in cfg["methods"]:
+            for layer in cfg["layers"]:
+                marker = (a.output_dir / "checkpoints" / method /
+                          f"layer_{layer}.complete.json")
+                if is_complete(marker, cfg):
+                    combined.extend(read_csv(a.output_dir / "metrics" / method /
+                        f"layer_{layer}" / source_name))
+        save_csv(a.output_dir / summary_name, combined)
+
+
 def compress(a, model, cfg):
     groups = _load_groups(a, cfg)
     rows = read_csv(a.output_dir / "compression_summary.csv") if a.resume else []
@@ -463,8 +701,13 @@ def compress(a, model, cfg):
     for method in a.methods:
         for layer in tqdm(cfg["layers"], desc=f"[compress] {method}", unit="layer"):
             out = a.output_dir / "checkpoints" / method / f"layer_{layer}.pt"
-            if a.resume and out.exists():
+            marker = out.with_suffix(".complete.json")
+            if a.resume and is_complete(marker, cfg):
                 continue
+            rows = [r for r in rows if not (r["method"] == method and int(r["layer"]) == layer)]
+            base_rows = [r for r in base_rows if not (r["method"] == method and int(r["layer"]) == layer)]
+            ffn_rows = [r for r in ffn_rows if not (r["method"] == method and int(r["layer"]) == layer)]
+            storage_rows = [r for r in storage_rows if not (r["method"] == method and int(r["layer"]) == layer)]
             trans_path = a.output_dir / "alignment" / method / f"layer_{layer}.pt"
             if not trans_path.exists():
                 raise FileNotFoundError(f"align first: {trans_path}")
@@ -480,17 +723,18 @@ def compress(a, model, cfg):
             layer_groups = groups[str(layer)]
             shape = cfg["architecture"]["projection_shapes"]
             max_matrix_bytes = max(int(np.prod(s)) * 4 for s in shape.values())
-            device = work_device(max_matrix_bytes * 4)
+            device = work_device(max_matrix_bytes * 8,
+                                 stage=f"compress layer {layer} {method}")
             state = {"format": FORMAT, "layer": layer, "method": method,
                      "groups": layer_groups, "bases": {}, "experts": {},
-                     "max_rank": max(a.ranks), "config_digest": digest(cfg)}
+                     "max_rank": max(a.ranks), "config_digest": digest(cfg),
+                     "compression_device": str(device)}
             spectrum = {}
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
             synchronize(device); started = time.perf_counter()
             for key in tqdm(PROJECTIONS, desc=f"[compress] layer {layer} {method}", leave=False):
                 original = read_weights(model, layer, key, cfg)
-                aligned = _aligned_weights(original, key, transform, method, torch.device("cpu"))
                 state["bases"][key] = {}
                 for gid, group in enumerate(tqdm(layer_groups, desc=f"[compress] {key} groups", leave=False)):
                     if len(group) == 1:
@@ -502,16 +746,30 @@ def compress(a, model, cfg):
                         base_rows.append({"method": method, "layer": layer, "projection": key,
                                           "group": gid, "group_size": 1, "expert": i,
                                           "base_weight_relative_l2": 0.0,
+                                          "base_weight_relative_l2_fp32": 0.0,
                                           "base_calibration_l2": 0.0,
-                                          "base_heldout_l2": 0.0})
+                                          "base_heldout_l2": 0.0,
+                                          "base_calibration_l2_fp32": 0.0,
+                                          "base_heldout_l2_fp32": 0.0})
                         for rank in a.ranks:
                             rows.append({"method": method, "layer": layer, "projection": key,
                                          "group": gid, "group_size": 1, "expert": i,
                                          "rank": rank, "residual_norm_ratio": 0.0,
                                          "energy_retention": 1.0,
-                                         "svd_truncation_relative_original": 0.0})
+                                         "svd_truncation_relative_original": 0.0,
+                                         "theoretical_weight_relative_l2_fp32": 0.0,
+                                         "theoretical_calibration_l2_fp32": 0.0,
+                                         "theoretical_heldout_l2_fp32": 0.0})
                         continue
-                    selected = [aligned[i].to(device) for i in group]
+                    selected = []
+                    for i in group:
+                        w = original[i].to(device)
+                        if method == "permutation":
+                            w = w.index_select(0 if key != "down" else 1,
+                                               transform["permutations"][i].to(device))
+                        elif method.startswith("gpa") and transform[key][i] is not None:
+                            w = right_rotate(w, transform[key][i].to(device))
+                        selected.append(w)
                     base = weighted_base(selected, info["frequency"][group])
                     state["bases"][key][gid] = base.to(torch.bfloat16).cpu()
                     for i, w in zip(group, selected):
@@ -529,36 +787,56 @@ def compress(a, model, cfg):
                                           if rotation is not None else base)
                         base_effective = _original_neuron_coordinates(
                             base_effective, key, method, transform, i)
+                        fp32_base_weight = _relative(base_effective, b_orig)
+                        fp32_base_cal = _output_error(b_orig, base_effective,
+                            cal["experts"][i][key]["covariance"])
+                        fp32_base_held = _output_error(b_orig, base_effective,
+                            held["experts"][i][key]["covariance"])
                         base_rows.append({"method": method, "layer": layer, "projection": key,
                                           "group": gid, "group_size": len(group), "expert": i,
-                                          "base_weight_relative_l2": _relative(base_effective, b_orig),
-                                          "base_calibration_l2": _output_error(b_orig, base_effective,
-                                              cal["experts"][i][key]["covariance"]),
-                                          "base_heldout_l2": _output_error(b_orig, base_effective,
-                                              held["experts"][i][key]["covariance"])})
+                                          "base_weight_relative_l2": fp32_base_weight,
+                                          "base_weight_relative_l2_fp32": fp32_base_weight,
+                                          "base_calibration_l2": fp32_base_cal,
+                                          "base_calibration_l2_fp32": fp32_base_cal,
+                                          "base_heldout_l2": fp32_base_held,
+                                          "base_heldout_l2_fp32": fp32_base_held})
                         energy = s.square(); total = energy.sum().clamp_min(1e-30)
                         for rank in a.ranks:
                             r = min(rank, len(s))
                             truncation = float(torch.sqrt(energy[r:].sum()) /
                                                torch.linalg.vector_norm(b_orig).clamp_min(1e-30))
+                            theoretical = base if r == 0 else base + (u[:, :r] * s[:r]) @ vh[:r]
+                            if rotation is not None:
+                                theoretical = right_rotate(theoretical,
+                                    rotation.to(device).transpose(-1, -2))
+                            theoretical = _original_neuron_coordinates(
+                                theoretical, key, method, transform, i)
                             rows.append({"method": method, "layer": layer, "projection": key,
                                          "group": gid, "group_size": len(group), "expert": i,
                                          "rank": rank, "residual_norm_ratio": float(
                                              torch.linalg.vector_norm(residual) /
                                              torch.linalg.vector_norm(b_orig).clamp_min(1e-30)),
                                          "energy_retention": float(energy[:r].sum() / total),
-                                         "svd_truncation_relative_original": truncation})
+                                         "svd_truncation_relative_original": truncation,
+                                         "theoretical_weight_relative_l2_fp32": _relative(
+                                             theoretical, b_orig),
+                                         "theoretical_calibration_l2_fp32": _output_error(
+                                             b_orig, theoretical,
+                                             cal["experts"][i][key]["covariance"]),
+                                         "theoretical_heldout_l2_fp32": _output_error(
+                                             b_orig, theoretical,
+                                             held["experts"][i][key]["covariance"])})
                     del selected, base
-                del original, aligned
+                del original
                 gc.collect()
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
             synchronize(device); seconds = time.perf_counter() - started
             state["compression_seconds"] = seconds
             peak_gpu_bytes = max((torch.cuda.max_memory_allocated(i)
                                   for i in range(torch.cuda.device_count())), default=0)
             indexed = {(r["projection"], r["expert"], r["rank"]): r for r in rows
                        if r["method"] == method and r["layer"] == layer}
+            base_index = {(r["projection"], r["expert"]): r for r in base_rows
+                          if r["method"] == method and r["layer"] == layer}
             for key in PROJECTIONS:
                 original = read_weights(model, layer, key, cfg)
                 for i, w in enumerate(tqdm(original, desc=f"[metrics] {key}", leave=False)):
@@ -568,11 +846,22 @@ def compress(a, model, cfg):
                             estimated = _original_neuron_coordinates(
                                 estimated, key, method, transform, i)
                         record = indexed[(key, i, rank)]
-                        record["final_weight_relative_l2"] = _relative(estimated, w)
-                        record["final_calibration_l2"] = _output_error(
+                        weight_error = _relative(estimated, w)
+                        calibration_error = _output_error(
                             w, estimated, cal["experts"][i][key]["covariance"])
-                        record["final_heldout_l2"] = _output_error(
+                        heldout_error = _output_error(
                             w, estimated, held["experts"][i][key]["covariance"])
+                        record.update({"final_weight_relative_l2": weight_error,
+                            "final_weight_relative_l2_bf16": weight_error,
+                            "final_calibration_l2": calibration_error,
+                            "final_calibration_l2_bf16": calibration_error,
+                            "final_heldout_l2": heldout_error,
+                            "final_heldout_l2_bf16": heldout_error})
+                        if rank == 0:
+                            base_index[(key, i)].update({
+                                "base_weight_relative_l2_bf16": weight_error,
+                                "base_calibration_l2_bf16": calibration_error,
+                                "base_heldout_l2_bf16": heldout_error})
                 del original
             samples = info.get("samples", {})
             if samples:
@@ -603,16 +892,34 @@ def compress(a, model, cfg):
                                      "effective_bpw": sizes["total_bytes"] * 8 / original_count,
                                      "compression_ratio": original_count * 2 / sizes["total_bytes"],
                                      "compression_seconds": seconds,
-                                     "peak_gpu_allocated_bytes": peak_gpu_bytes})
+                                     "peak_gpu_allocated_bytes": peak_gpu_bytes,
+                                     "execution_device": str(device)})
             spath = a.output_dir / "residual_spectrum" / method / f"layer_{layer}.npz"
             spath.parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(spath, **spectrum)
-            save_csv(a.output_dir / "base_summary.csv", base_rows)
-            save_csv(a.output_dir / "compression_summary.csv", rows)
-            save_csv(a.output_dir / "expert_ffn_summary.csv", ffn_rows)
-            save_csv(a.output_dir / "storage_summary.csv", storage_rows)
+            temporary = spath.with_name(spath.stem + f".tmp{os.getpid()}.npz")
+            np.savez_compressed(temporary, **spectrum)
+            os.replace(temporary, spath)
+            metrics_dir = a.output_dir / "metrics" / method / f"layer_{layer}"
+            parts = {"base.csv": base_rows, "compression.csv": rows,
+                     "ffn.csv": ffn_rows, "storage.csv": storage_rows}
+            metric_paths = []
+            for filename, records in parts.items():
+                path = metrics_dir / filename
+                selected_records = [r for r in records if r["method"] == method and
+                                    int(r["layer"]) == layer]
+                if selected_records:
+                    save_csv(path, selected_records)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("")
+                metric_paths.append(path)
+            mark_complete(marker, cfg, [out, spath, *metric_paths])
+            _rebuild_compression_summaries(a, cfg)
+            report(a, cfg)
             del state, info, cal, held, spectrum
             gc.collect()
+    _rebuild_compression_summaries(a, cfg)
+    report(a, cfg)
 
 
 class DenseExpert(nn.Module):
@@ -634,8 +941,10 @@ def install_dense(model, a, cfg, method, rank):
     from accelerate.hooks import remove_hook_from_module
     from accelerate import cpu_offload
     for layer in tqdm(cfg["layers"], desc=f"[dense] {method} r{rank}", unit="layer"):
-        state = torch.load(a.output_dir / "checkpoints" / method /
-                           f"layer_{layer}.pt", map_location="cpu", weights_only=False)
+        checkpoint = a.output_dir / "checkpoints" / method / f"layer_{layer}.pt"
+        if not is_complete(checkpoint.with_suffix(".complete.json"), cfg):
+            raise FileNotFoundError(f"incomplete compression checkpoint: {checkpoint}")
+        state = torch.load(checkpoint, map_location="cpu", weights_only=False)
         if state["config_digest"] != digest(cfg) or rank > state["max_rank"]:
             raise ValueError("checkpoint fingerprint/rank differs")
         block = model.model.layers[layer].mlp
@@ -658,12 +967,18 @@ def install_dense(model, a, cfg, method, rank):
         gc.collect()
 
 
+def _eval_signature(a, cfg, method, rank):
+    return {"config_digest": digest(cfg), "method": method, "rank": rank,
+            "tasks": a.task, "eval_limit": a.eval_limit,
+            "eval_batch_size": a.eval_batch_size, "evaluation": "dense-bf16-v1"}
+
+
 def _eval_one(a, cfg, method, rank):
     out = a.output_dir / "evaluation" / method / f"rank_{rank}"
     metrics_path = out / "eval_metrics.json"
     if a.resume and metrics_path.exists():
         payload = json.loads(metrics_path.read_text())
-        if payload.get("config_digest") == digest(cfg) and payload.get("tasks") == a.task:
+        if payload.get("request_signature") == _eval_signature(a, cfg, method, rank):
             return payload
     model, tokenizer = load_model(a.model_path, a.gpu_memory_fraction)
     if method != "original":
@@ -681,15 +996,18 @@ def _eval_one(a, cfg, method, rank):
     routed_weights = sum(np.prod(shape) for shape in cfg["architecture"]["projection_shapes"].values()) * cfg["architecture"]["num_experts"] * len(cfg["layers"])
     storage = {"original_routed_bytes": routed_weights * 2}
     if method != "original":
-        counts = [storage_bytes(torch.load(a.output_dir / "checkpoints" / method /
-                   f"layer_{layer}.pt", map_location="cpu", weights_only=False), rank)
-                  for layer in cfg["layers"]]
+        counts = [r for r in read_csv(a.output_dir / "storage_summary.csv")
+                  if r["method"] == method and int(r["rank"]) == rank and
+                  int(r["layer"]) in cfg["layers"]]
+        if len(counts) != len(cfg["layers"]):
+            raise FileNotFoundError("storage metrics missing for one or more compressed layers")
         for key in ("base_bytes", "residual_bytes", "rotation_bytes", "total_bytes"):
-            storage[key] = sum(item[key] for item in counts)
+            storage[key] = sum(int(item[key]) for item in counts)
         storage["effective_bpw"] = storage["total_bytes"] * 8 / routed_weights
         storage["compression_ratio"] = storage["original_routed_bytes"] / storage["total_bytes"]
     payload = {"method": method, "rank": rank, "tasks": a.task,
                "config_digest": digest(cfg), "task_summary": summary,
+               "request_signature": _eval_signature(a, cfg, method, rank),
                "task_results": result.get("results", {}), "storage": storage,
                "evaluation_seconds": seconds,
                "dense_evaluation": method != "original",
@@ -720,10 +1038,26 @@ def evaluate(a, cfg):
 
 
 def report(a, cfg):
+    def average(records, field):
+        values = [float(r[field]) for r in records if r.get(field) not in (None, "", "None")]
+        return sum(values) / len(values) if values else None
+
     evaluations = {(r["method"], int(r["rank"])): r
                    for r in read_csv(a.output_dir / "eval_summary.csv")}
     storage = read_csv(a.output_dir / "storage_summary.csv")
     compression = read_csv(a.output_dir / "compression_summary.csv")
+    bases = read_csv(a.output_dir / "base_summary.csv")
+    ffn = read_csv(a.output_dir / "expert_ffn_summary.csv")
+    alignment = read_csv(a.output_dir / "alignment_summary.csv")
+    group_stats = read_csv(a.output_dir / "group_statistics.csv")
+    compression_fields = ("residual_norm_ratio", "energy_retention",
+        "svd_truncation_relative_original", "theoretical_weight_relative_l2_fp32",
+        "theoretical_calibration_l2_fp32", "theoretical_heldout_l2_fp32",
+        "final_weight_relative_l2_bf16", "final_calibration_l2_bf16",
+        "final_heldout_l2_bf16")
+    base_fields = ("base_weight_relative_l2_fp32", "base_calibration_l2_fp32",
+                   "base_heldout_l2_fp32", "base_weight_relative_l2_bf16",
+                   "base_calibration_l2_bf16", "base_heldout_l2_bf16")
     grouped_metrics = {}
     for record in compression:
         key = (record["method"], record["rank"], record["layer"],
@@ -734,18 +1068,19 @@ def report(a, cfg):
         item = {"method": method, "rank": rank, "layer": layer,
                 "projection": projection, "group_size": group_size,
                 "expert_count": len(subset)}
-        for field in ("residual_norm_ratio", "energy_retention",
-                      "svd_truncation_relative_original", "final_weight_relative_l2",
-                      "final_calibration_l2", "final_heldout_l2"):
-            values = [float(r[field]) for r in subset if r.get(field) not in (None, "", "None")]
-            if values:
-                item[f"mean_{field}"] = sum(values) / len(values)
+        for field in compression_fields:
+            value = average(subset, field)
+            if value is not None:
+                item[f"mean_{field}"] = value
         aggregated.append(item)
     save_csv(a.output_dir / "compression_aggregate.csv", aggregated)
     rows = []
+    by_group = []
     for method, rank in [("original", 0)] + [(m, r) for m in a.methods for r in a.ranks]:
         part = [r for r in storage if r["method"] == method and int(r["rank"]) == rank]
         metrics = [r for r in compression if r["method"] == method and int(r["rank"]) == rank]
+        base_part = [r for r in bases if r["method"] == method]
+        ffn_part = [r for r in ffn if r["method"] == method and int(r["rank"]) == rank]
         row = {"method": method, "rank": rank}
         if part:
             for field in ("base_bytes", "residual_bytes", "rotation_bytes", "total_bytes",
@@ -758,24 +1093,115 @@ def report(a, cfg):
             row["checkpoint_file_bytes"] = sum(int(r["checkpoint_file_bytes"]) for r in part)
             row["peak_gpu_allocated_bytes"] = max(int(r["peak_gpu_allocated_bytes"])
                                                    for r in part)
-        for subset_name, subset in (("all", metrics), ("non_singleton", [r for r in metrics
-                                           if int(r["group_size"]) > 1])):
-            for field in ("final_weight_relative_l2", "final_calibration_l2", "final_heldout_l2"):
-                values = [float(r[field]) for r in subset if r.get(field) not in (None, "", "None")]
-                if values:
-                    row[f"{subset_name}_{field}"] = sum(values) / len(values)
+            row["compression_devices"] = ",".join(sorted({r["execution_device"] for r in part}))
+        for scope, size in (("all", None), ("non_singleton", "non_singleton"),
+                            *((f"group_size_{s}", s) for s in sorted(
+                                {int(r["group_size"]) for r in metrics}))):
+            def selected(records):
+                return [r for r in records if size is None or
+                        (int(r["group_size"]) > 1 if size == "non_singleton"
+                         else int(r["group_size"]) == size)]
+            scoped_metrics = selected(metrics)
+            scoped_base = selected(base_part)
+            scoped_ffn = selected(ffn_part)
+            values = {}
+            for field, records in ((*((f, scoped_metrics) for f in compression_fields),
+                                    *((f, scoped_base) for f in base_fields))):
+                mean = average(records, field)
+                if mean is not None:
+                    values[field] = mean
+            for split in ("calibration", "heldout"):
+                split_rows = [r for r in scoped_ffn if r["split"] == split]
+                for field in ("base_ffn_relative_l2", "final_ffn_relative_l2"):
+                    mean = average(split_rows, field)
+                    if mean is not None:
+                        values[f"{split}_{field}"] = mean
+            if scope in ("all", "non_singleton"):
+                row.update({f"{scope}_{field}": value for field, value in values.items()})
+            elif values:
+                row.update({f"{scope}_{field}": value for field, value in values.items()})
+                by_group.append({"method": method, "rank": rank, "group_size": size,
+                                 "expert_projection_count": len(scoped_metrics), **values})
+        for projection in PROJECTIONS:
+            projection_metrics = [r for r in metrics if r["projection"] == projection]
+            for field in ("residual_norm_ratio", "energy_retention",
+                          "final_calibration_l2_bf16", "final_heldout_l2_bf16"):
+                mean = average(projection_metrics, field)
+                if mean is not None:
+                    row[f"{projection}_{field}"] = mean
+        if method != "original":
+            for stage in ("before", "after"):
+                target_method = "original" if stage == "before" else method
+                stage_rows = [r for r in alignment if r["method"] == target_method and
+                              r["stage"] == stage and r["projection"] in PROJECTIONS]
+                for field in ("cosine", "cka", "frobenius", "normalized_frobenius",
+                              "distance_fixed_center", "distance_own_center",
+                              "left_topk", "right_topk"):
+                    mean = average([r for r in stage_rows if r["metric"] == field], "mean")
+                    if mean is not None:
+                        row[f"alignment_{stage}_{field}"] = mean
+                        for projection in PROJECTIONS:
+                            projection_mean = average([r for r in stage_rows if
+                                r["metric"] == field and r["projection"] == projection], "mean")
+                            if projection_mean is not None:
+                                row[f"{projection}_alignment_{stage}_{field}"] = projection_mean
+            times = [float(r["mean"]) for r in alignment if r["method"] == method and
+                     r["metric"] == "alignment_seconds"]
+            if times:
+                row["alignment_seconds"] = sum(times)
+                row["alignment_devices"] = ",".join(sorted({r.get("execution_device", "unknown")
+                    for r in alignment if r["method"] == method and
+                    r["metric"] == "alignment_seconds"}))
+        if group_stats and method != "original":
+            row["mean_maximum_group_size"] = average(group_stats, "maximum_group_size")
+            row["mean_singleton_ratio"] = average(group_stats, "singleton_ratio")
         row.update({k: v for k, v in evaluations.get((method, rank), {}).items()
                     if k not in ("method", "rank")})
-        if part or (method, rank) in evaluations:
-            rows.append(row)
+        rows.append(row)
+    save_csv(a.output_dir / "summary_by_group_size.csv", by_group)
     save_csv(a.output_dir / "summary.csv", rows)
+    def table(title, fields):
+        result = [f"## {title}", "", "| " + " | ".join(fields) + " |",
+                  "|" + "|".join("---:" for _ in fields) + "|"]
+        for item in rows:
+            values = []
+            for field in fields:
+                value = item.get(field)
+                values.append(f"{value:.5g}" if isinstance(value, float) else
+                              str(value) if value is not None else "pending")
+            result.append("| " + " | ".join(values) + " |")
+        return result + [""]
     lines = ["# Global expert alignment and decomposition", "",
-             f"Model: `{cfg['model_path']}`", "",
-             "| Method | Rank | ARC average accuracy | ARC average acc_norm | Effective BPW |",
-             "|---|---:|---:|---:|---:|"]
-    for row in rows:
-        lines.append(f"| {row['method']} | {row['rank']} | {row.get('average_accuracy', 'pending')} | "
-                     f"{row.get('average_acc_norm', 'pending')} | {row.get('effective_bpw', 'original BF16')} |")
+             f"Model: `{cfg['model_path']}`", ""]
+    lines += table("Downstream and storage", ("method", "rank", "arc_easy_acc",
+        "arc_easy_acc_norm", "arc_challenge_acc", "arc_challenge_acc_norm",
+        "average_accuracy", "average_acc_norm", "effective_bpw", "compression_ratio"))
+    lines += table("Alignment diagnostics", ("method", "rank",
+        "alignment_before_cosine", "alignment_after_cosine",
+        "alignment_before_cka", "alignment_after_cka",
+        "alignment_before_frobenius", "alignment_after_frobenius",
+        "alignment_before_distance_fixed_center", "alignment_after_distance_fixed_center",
+        "alignment_before_distance_own_center", "alignment_after_distance_own_center",
+        "alignment_before_left_topk", "alignment_after_left_topk",
+        "alignment_before_right_topk", "alignment_after_right_topk", "alignment_seconds"))
+    lines += table("Base and residual errors", ("method", "rank",
+        "all_base_calibration_l2_fp32", "all_base_calibration_l2_bf16",
+        "all_base_heldout_l2_fp32", "all_base_heldout_l2_bf16",
+        "all_calibration_base_ffn_relative_l2", "all_residual_norm_ratio",
+        "all_energy_retention", "all_svd_truncation_relative_original",
+        "all_theoretical_calibration_l2_fp32", "all_final_calibration_l2_bf16",
+        "all_final_heldout_l2_bf16", "all_heldout_final_ffn_relative_l2",
+        "non_singleton_final_calibration_l2_bf16"))
+    lines += ["## Group-size means", "",
+              "| Method | Rank | Group size | Residual norm | Energy retained | "
+              "Final calibration L2 (BF16) | Final held-out L2 (BF16) |",
+              "|---|---:|---:|---:|---:|---:|---:|"]
+    for item in by_group:
+        lines.append("| " + " | ".join(str(item.get(field, "pending")) for field in (
+            "method", "rank", "group_size", "residual_norm_ratio", "energy_retention",
+            "final_calibration_l2_bf16", "final_heldout_l2_bf16")) + " |")
+    lines += ["", "Layer/projection means: `compression_aggregate.csv`; "
+              "per-expert center distances: alignment NPZ and CSV files.", ""]
     lines += ["", "Dense BF16 reconstruction is used for evaluation. BPW counts the "
               "compressed base, low-rank factors, and GPA rotations, not dense evaluation weights."]
     (a.output_dir / "SUMMARY.md").write_text("\n".join(lines) + "\n")
@@ -787,24 +1213,42 @@ def main(argv=None):
     ensure_model_snapshot(a.model_path)
     spec = model_spec_from_path(a.model_path)
     layers = select(a.layers, spec["num_layers"])
+    a.heatmap_layers = select(a.heatmap_layers, spec["num_layers"])
+    a.exact_svd_check_layers = select(a.exact_svd_check_layers, spec["num_layers"])
     cfg = config(a, spec, layers)
     a.output_dir.mkdir(parents=True, exist_ok=True)
     check_manifest(a.output_dir / "manifest.json", cfg, a.resume)
     atomic_json(a.output_dir / "config.json", cfg)
     if a.mode == "report":
         report(a, cfg); return
-    needs_model = a.mode in ("calibrate", "align", "compress", "sweep")
     model = tokenizer = None
-    if needs_model:
+    calibration_root = a.output_dir / "cache" / "global_calibration"
+    calibration_complete = all(is_complete(calibration_root /
+        f"layer_{layer}.complete.json", cfg) for layer in layers)
+    if a.mode in ("calibrate", "sweep") and not calibration_complete:
         model, tokenizer = load_model(a.model_path, a.gpu_memory_fraction)
         if validate_model(model) != spec:
             raise ValueError("loaded model architecture differs from config")
-    if a.mode in ("calibrate", "sweep"):
         calibrate(a, model, tokenizer, cfg)
+        report(a, cfg)
+        if a.mode == "sweep":
+            del model, tokenizer
+            model = tokenizer = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    elif a.mode == "calibrate":
+        calibrate(a, None, None, cfg)
+        report(a, cfg)
+    if a.mode in ("align", "compress", "sweep"):
+        model, tokenizer = load_model(a.model_path, model_load_fraction(a))
+        if validate_model(model) != spec:
+            raise ValueError("loaded model architecture differs from config")
     if a.mode in ("align", "sweep"):
         align(a, model, cfg)
     if a.mode in ("group", "sweep"):
         grouping(a, cfg)
+        report(a, cfg)
     if a.mode in ("compress", "sweep"):
         compress(a, model, cfg)
     if model is not None:

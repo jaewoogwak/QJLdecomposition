@@ -25,10 +25,12 @@ def synchronize(device):
         torch.cuda.synchronize(device)
 
 
-def neuron_permutation(reference, target):
+def neuron_permutation(reference, target, device=None):
     """Match target neurons to reference (rows of gate/up, columns of down)."""
-    rg, ru, rd = (reference[k].float() for k in PROJECTIONS)
-    tg, tu, td = (target[k].float() for k in PROJECTIONS)
+    if device is None:
+        device = reference["gate"].device
+    rg, ru, rd = (reference[k].to(device=device, dtype=torch.float32) for k in PROJECTIONS)
+    tg, tu, td = (target[k].to(device=device, dtype=torch.float32) for k in PROJECTIONS)
     score = rg @ tg.T + ru @ tu.T + rd.T @ td
     row, col = linear_sum_assignment(score.cpu().numpy(), maximize=True)
     if not np.array_equal(row, np.arange(score.shape[0])):
@@ -188,23 +190,39 @@ def storage_bytes(state, rank, dtype_bytes=2):
             "rotation_bytes": rotation, "total_bytes": base + residual + rotation}
 
 
-def similarity_metrics(weights, reference_center=None, top_k=16):
-    """CKA treats matrix rows as samples; top-k singular subspaces use |UᵀU|²/k."""
+def _chunked_pairwise_dot(tensors, chunk=65536):
+    """Compute all pairwise dot products with bounded temporary storage."""
+    flat = [t.reshape(-1) for t in tensors]
+    n, length = len(flat), flat[0].numel()
+    result = torch.zeros(n, n, dtype=torch.float64)
+    for start in range(0, length, chunk):
+        block = torch.stack([t[start:start + chunk] for t in flat]).double()
+        result.addmm_(block, block.T)
+    return result
+
+
+def similarity_metrics(weights, reference_center=None, top_k=16, *, exact_svd=False):
+    """Rows are CKA samples; top-k subspace overlap uses |UᵀU|²/k."""
     x = [w.float().cpu() for w in weights]
     n = len(x)
-    cosine = np.eye(n)
-    cka = np.eye(n)
-    distance = np.zeros((n, n))
-    normalized = np.zeros((n, n))
-    left = np.eye(n)
-    right = np.eye(n)
-    norms = [torch.linalg.vector_norm(w) for w in x]
+    dot = _chunked_pairwise_dot(x)
+    norms = dot.diag().clamp_min(0).sqrt()
+    cosine = (dot / (norms[:, None] * norms[None, :]).clamp_min(1e-30)).numpy()
+    distance = (norms.square()[:, None] + norms.square()[None, :] - 2 * dot).clamp_min(0).sqrt().numpy()
+    normalized = distance / ((norms[:, None] + norms[None, :]).numpy() / 2).clip(min=1e-30)
+    np.fill_diagonal(distance, 0)
+    np.fill_diagonal(normalized, 0)
     centered = [w - w.mean(0, keepdim=True) for w in x]
     sample_grams = [z @ z.T for z in centered]
-    gram_norm = [torch.linalg.vector_norm(g) for g in sample_grams]
+    gram_dot = _chunked_pairwise_dot(sample_grams)
+    gram_norm = gram_dot.diag().clamp_min(0).sqrt()
+    cka = (gram_dot / (gram_norm[:, None] * gram_norm[None, :]).clamp_min(1e-30)).numpy()
+    del sample_grams, gram_dot
+    left = np.eye(n)
+    right = np.eye(n)
     vectors = []
     for w in x:
-        if max(w.shape) <= 512:
+        if exact_svd or max(w.shape) <= 512:
             u, _, vh = torch.linalg.svd(w, full_matrices=False)
         else:
             # A deterministic truncated SVD keeps 64-expert diagnostics tractable.
@@ -215,20 +233,13 @@ def similarity_metrics(weights, reference_center=None, top_k=16):
         vectors.append((u, vh))
     for i in range(n):
         for j in range(i + 1, n):
-            a, b = x[i], x[j]
-            dot = float((a * b).sum())
-            cosine[i, j] = cosine[j, i] = dot / max(float(norms[i] * norms[j]), 1e-30)
-            cka[i, j] = cka[j, i] = float((sample_grams[i] * sample_grams[j]).sum()) / max(float(gram_norm[i] * gram_norm[j]), 1e-30)
-            d = float(torch.linalg.vector_norm(a - b))
-            distance[i, j] = distance[j, i] = d
-            normalized[i, j] = normalized[j, i] = d / max(float((norms[i] + norms[j]) / 2), 1e-30)
             ui, vi = vectors[i]; uj, vj = vectors[j]
             kl = min(top_k, ui.shape[1], uj.shape[1]); kr = min(top_k, vi.shape[0], vj.shape[0])
             left[i, j] = left[j, i] = float((ui[:, :kl].T @ uj[:, :kl]).square().sum() / kl)
             right[i, j] = right[j, i] = float((vi[:kr] @ vj[:kr].T).square().sum() / kr)
-    center = torch.stack(x).mean(0)
+    center = sum(x) / n
     fixed = center if reference_center is None else reference_center.float().cpu()
     return {"cosine": cosine, "cka": cka, "frobenius": distance,
             "normalized_frobenius": normalized, "left_topk": left, "right_topk": right,
-            "distance_own_center": [float(torch.linalg.vector_norm(w - center)) for w in x],
-            "distance_fixed_center": [float(torch.linalg.vector_norm(w - fixed)) for w in x]}
+            "distance_own_center": np.array([float(torch.linalg.vector_norm(w - center)) for w in x]),
+            "distance_fixed_center": np.array([float(torch.linalg.vector_norm(w - fixed)) for w in x])}

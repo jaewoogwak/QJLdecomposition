@@ -1055,11 +1055,26 @@ with the analogous expression for right vectors. Full SVD is used when the
 matrix's largest dimension is at most 512; larger matrices use a deterministic
 rank-`k+8` randomized SVD for this *diagnostic only*. Distances to the fixed
 original-expert center and the method's own center are reported separately.
-Alignment time synchronizes CUDA immediately around the alignment operation;
-weight transfers, diagnostics, and file writes are excluded. Compression uses
+Pairwise cosine, CKA, and Frobenius distance use chunked matrix multiplication.
+The original before-alignment NPZ is computed once per layer/projection and
+shared by every method; the no-alignment after metrics reuse it. All layers
+write NPZ and per-expert `center_distances.csv`; `--heatmap-layers 0,8,15`
+selects which layers also render PNG. `--exact-svd-check-layers 0` compares
+the randomized top-k diagnostic with exact SVD on two experts. GPA metadata
+records objective loss, convergence, iterations, iteration history, and
+CKA/singular-value invariance checks.
+
+Alignment timing includes weight staging and fitting, with CUDA synchronized
+at the boundaries; diagnostics and file writes are excluded. On a 16GB GPU,
+`--workspace-gpu-gib 6` reserves room for GPA/SVD by CPU-offloading part of
+the original model. Projection weights and permutations are staged to GPU as
+needed. Any CPU fallback is printed and its device recorded. Compression uses
 exact FP32 residual SVD and stores BF16 bases/factors; GPA rotations remain
 FP32. `storage_summary.csv` counts rank-specific stored tensor bytes, while
-`checkpoint_file_bytes` is the actual max-rank `.pt` file size.
+`checkpoint_file_bytes` is the actual max-rank `.pt` file size. Theoretical
+FP32 truncation and output errors are separate from errors measured after
+storing the BF16 representation. Rank-zero stored error equals base-only
+stored error.
 
 Evaluation reconstructs dense BF16 expert weights layer by layer and uses the
 native MoE forward. The routed-expert BPW and compression ratio count the
@@ -1076,7 +1091,9 @@ as part of this implementation.
   --mode sweep --layers all \
   --methods none,permutation,gpa256,gpafull \
   --ranks 0,64,128,256,512 \
-  --output-dir results/global_expert_alignment/olmoe_instruct \
+  --workspace-gpu-gib 6 --heatmap-layers 0,8,15 \
+  --exact-svd-check-layers 0 \
+  --output-dir results/global_expert_alignment/olmoe_instruct_v2 \
   --task arc_easy,arc_challenge --eval-batch-size 16 --resume
 ```
 
@@ -1087,7 +1104,7 @@ for every stage. The `--resume` flag validates the manifest and skips completed
 layer checkpoints or evaluations.
 
 ```bash
-COMMON="--model-path $HOME/models/OLMoE-1B-7B-0125-Instruct --layers all --methods none,permutation,gpa256,gpafull --ranks 0,64,128,256,512 --output-dir results/global_expert_alignment/olmoe_instruct --resume"
+COMMON="--model-path $HOME/models/OLMoE-1B-7B-0125-Instruct --layers all --methods none,permutation,gpa256,gpafull --ranks 0,64,128,256,512 --workspace-gpu-gib 6 --heatmap-layers 0,8,15 --exact-svd-check-layers 0 --output-dir results/global_expert_alignment/olmoe_instruct_v2 --resume"
 .venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode calibrate $COMMON
 .venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode align $COMMON
 .venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode group $COMMON
@@ -1098,7 +1115,10 @@ COMMON="--model-path $HOME/models/OLMoE-1B-7B-0125-Instruct --layers all --metho
 
 `--mode sweep --skip-eval` stops after compression and reporting. Results include
 `config.json`, `manifest.json`, calibration/group/alignment/base/compression/
-expert FFN/storage/evaluation CSV files, per-layer `alignment_matrices/` PNG and
-NPZ files, `residual_spectrum/` NPZ files, per-layer checkpoints under
-`checkpoints/`, and `SUMMARY.md`. Generated tensors are under ignored `results/`
+expert FFN/storage/evaluation CSV files, `summary.csv`,
+`summary_by_group_size.csv`, selected `alignment_matrices/` PNG and all-layer
+NPZ files, `residual_spectrum/` NPZ files, GPA metadata, per-layer checkpoints
+and completion markers under `checkpoints/`, and `SUMMARY.md`. A checkpoint is
+considered complete only after its metrics and spectrum are saved. Generated
+tensors are under ignored `results/`
 and are not intended for Git.

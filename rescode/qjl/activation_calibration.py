@@ -256,7 +256,9 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
             output_dir = _hidden_dir(cache_dir, split, layer_idx)
             ready_hidden = (_disk_hidden_paths(output_dir, len(split_batches))
                             if mode == "disk" and resume else None)
-            if ready_hidden is not None and completed_cov:
+            needs_observer = (observer is not None and
+                              (not hasattr(observer, "skip") or layer_idx not in observer.skip))
+            if ready_hidden is not None and completed_cov and not needs_observer:
                 next_hidden[split] = ready_hidden
                 if bar is not None:
                     bar.set_description_str(f"[calibrate] {split} layer {layer_idx}", refresh=False)
