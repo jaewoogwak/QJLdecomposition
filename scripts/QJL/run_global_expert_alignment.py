@@ -19,6 +19,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from tqdm import tqdm
+from transformers import AutoModelForCausalLM
 
 from diagnose_codebook_base import select
 from run_base_bundling import DEFAULT_MODEL_PATH, ensure_model_snapshot, load_model
@@ -87,13 +88,22 @@ def args_parse(argv=None):
     p.add_argument("--groups", type=int, default=0, help="0 selects Qwen=30, OLMoE=32")
     p.add_argument("--gpa-solver", choices=("legacy", "qr-reduced", "qr-hybrid", "auto"), default="legacy")
     p.add_argument("--gpa-polar-backend", choices=("svd", "qdwh"), default="svd")
+    p.add_argument("--full-gpa-solver", choices=("legacy", "qr-reduced", "qr-hybrid", "auto"),
+                   help="Full GPA solver only; defaults to --gpa-solver")
+    p.add_argument("--full-gpa-polar-backend", choices=("svd", "qdwh"),
+                   help="Full GPA polar backend only; defaults to --gpa-polar-backend")
+    p.add_argument("--full-gpa-svd-driver", choices=("gesvdj", "gesvd", "auto"),
+                   default="gesvdj")
+    p.add_argument("--full-gpa-expert-chunk-size", type=int,
+                   choices=(1, 4, 8, 16, 64), default=64)
+    p.add_argument("--full-gpa-device", choices=("auto", "cuda", "cpu"), default="auto")
     p.add_argument("--singular-top-k", type=int, default=16)
     p.add_argument("--task", default="arc_easy,arc_challenge")
     p.add_argument("--eval-batch-size", type=int, default=16)
     p.add_argument("--eval-limit", type=int, default=0)
     p.add_argument("--gpu-memory-fraction", type=float, default=.94)
     p.add_argument("--workspace-gpu-gib", type=float, default=6.0,
-                   help="GPU memory reserved for GPA/SVD during align/compress")
+                   help="retained for command compatibility; align/compress stage model on CPU")
     p.add_argument("--heatmap-layers", default="0",
                    help="Layer IDs for PNG heatmaps, or all; NPZ is saved for every layer")
     p.add_argument("--exact-svd-check-layers", default="0",
@@ -127,6 +137,18 @@ def config(a, spec, layers):
             "groups": groups, "grouping": "all-expert-mean-output-euclidean-average",
             "gpa_solver": a.gpa_solver, "gpa_polar_backend": a.gpa_polar_backend,
             "singular_top_k": a.singular_top_k}
+
+
+def method_config(cfg, a, method):
+    """Keep calibration/other-method fingerprints stable across Full GPA tuning."""
+    if method != "gpafull":
+        return cfg
+    return {**cfg, "gpafull": {
+        "solver": getattr(a, "full_gpa_solver", None) or cfg.get("gpa_solver", "legacy"),
+        "polar_backend": getattr(a, "full_gpa_polar_backend", None) or cfg.get("gpa_polar_backend", "svd"),
+        "svd_driver": getattr(a, "full_gpa_svd_driver", "gesvdj"),
+        "expert_chunk_size": getattr(a, "full_gpa_expert_chunk_size", 64),
+        "device": getattr(a, "full_gpa_device", "auto")}}
 
 
 def check_manifest(path, value, resume):
@@ -321,13 +343,37 @@ def read_weights(model, layer, key, cfg, device="cpu"):
             for i in range(len(block.experts))]
 
 
-def work_device(bytes_required, *, stage="work"):
+def cuda_memory_state(*, release_cache=False):
     if not torch.cuda.is_available():
+        return {"allocated_bytes": 0, "reserved_bytes": 0, "free_bytes": 0}
+    if release_cache:
+        torch.cuda.empty_cache()
+    free, _ = torch.cuda.mem_get_info()
+    return {"allocated_bytes": torch.cuda.memory_allocated(),
+            "reserved_bytes": torch.cuda.memory_reserved(), "free_bytes": free}
+
+
+def work_device(bytes_required, *, stage="work", requested="auto"):
+    if requested not in ("auto", "cuda", "cpu"):
+        raise ValueError(f"invalid execution device: {requested}")
+    if requested == "cpu":
+        print(f"[{stage}] execution device: CPU (requested)", flush=True)
+        return torch.device("cpu")
+    if not torch.cuda.is_available():
+        if requested == "cuda":
+            raise RuntimeError(f"[{stage}] CUDA requested but unavailable")
         print(f"[{stage}] CPU fallback: CUDA unavailable", flush=True)
         return torch.device("cpu")
-    free, _ = torch.cuda.mem_get_info()
+    memory = cuda_memory_state(release_cache=True)
+    free = memory["free_bytes"]
+    print(f"[{stage}] CUDA allocated={memory['allocated_bytes']/1024**3:.2f} GiB "
+          f"reserved={memory['reserved_bytes']/1024**3:.2f} GiB "
+          f"free={free/1024**3:.2f} GiB", flush=True)
     threshold = int(bytes_required * 1.3 + 512 * 1024**2)
     if free < threshold:
+        if requested == "cuda":
+            raise MemoryError(f"[{stage}] CUDA forced but free {free/1024**3:.2f} GiB "
+                              f"< estimated {threshold/1024**3:.2f} GiB")
         print(f"[{stage}] CPU fallback: free CUDA {free / 1024**3:.2f} GiB < "
               f"estimated {threshold / 1024**3:.2f} GiB", flush=True)
         return torch.device("cpu")
@@ -345,6 +391,16 @@ def model_load_fraction(a):
     return fraction
 
 
+def load_staging_model(source):
+    """Alignment and compression only read weights; keep the model off GPU."""
+    model = AutoModelForCausalLM.from_pretrained(str(source),
+        torch_dtype=torch.bfloat16, device_map="cpu", low_cpu_mem_usage=True,
+        trust_remote_code=True)
+    model.eval()
+    print("[model] CPU weight staging for alignment/compression", flush=True)
+    return model
+
+
 def _plot_matrices(path, matrices):
     import matplotlib
     matplotlib.use("Agg")
@@ -360,12 +416,12 @@ def _plot_matrices(path, matrices):
         fig.tight_layout(); fig.savefig(path / f"{key}.png", dpi=160); plt.close(fig)
 
 
-def _save_analysis(a, layer, method, key, stage, weights, reference):
+def _save_analysis(a, layer, method, key, stage, weights, reference, *, reuse_cache=True):
     out = a.output_dir / "alignment_matrices" / method / f"layer_{layer}" / key / stage
     out.mkdir(parents=True, exist_ok=True)
     npz = out / "matrices.npz"
     rows_path = out / "metrics.json"
-    if a.resume and npz.is_file() and rows_path.is_file():
+    if a.resume and reuse_cache and npz.is_file() and rows_path.is_file():
         cached_rows = json.loads(rows_path.read_text())
         needs_exact = (layer in getattr(a, "exact_svd_check_layers", [0]) and
                        len(weights) >= 2 and (method == "original" or method.startswith("gpa")) and
@@ -445,7 +501,7 @@ def _rebuild_alignment_summary(a, cfg):
             directory = a.output_dir / "alignment" / method
             marker = directory / f"layer_{layer}.complete.json"
             records = directory / f"layer_{layer}_metrics.json"
-            if is_complete(marker, cfg) and records.is_file():
+            if is_complete(marker, method_config(cfg, a, method)) and records.is_file():
                 rows.extend(json.loads(records.read_text()))
     save_csv(a.output_dir / "alignment_summary.csv", rows)
 
@@ -472,34 +528,65 @@ def _gpa_fit(original, a, method, layer, key):
     count = (original[0].shape[1] + size - 1) // size
     transform_bytes = n * count * size * size * 4
     weight_bytes = sum(w.numel() * 4 for w in original)
+    solver = (getattr(a, "full_gpa_solver", None) or a.gpa_solver
+              if method == "gpafull" else a.gpa_solver)
+    polar_backend = (getattr(a, "full_gpa_polar_backend", None) or a.gpa_polar_backend
+                     if method == "gpafull" else a.gpa_polar_backend)
+    svd_driver = (getattr(a, "full_gpa_svd_driver", "gesvdj")
+                  if method == "gpafull" else "gesvdj")
+    chunk_size = (getattr(a, "full_gpa_expert_chunk_size", 64)
+                  if method == "gpafull" and solver == "legacy" and
+                  polar_backend == "svd" else None)
+    requested = (getattr(a, "full_gpa_device", "auto")
+                 if method == "gpafull" else "auto")
     device = work_device(weight_bytes * 2 + transform_bytes * 2,
-                         stage=f"align layer {layer} {key} {method}")
+                         stage=f"align layer {layer} {key} {method}", requested=requested)
+    memory_before = cuda_memory_state()
     progress_bar = tqdm(total=count * 20, desc=f"[GPA] {layer} {key} {method}",
                         unit="iteration", leave=False)
     def progress(_block, _iteration, block_count, _maximum):
         progress_bar.update(block_count)
     try:
         synchronize(device); started = time.perf_counter()
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
         staged = [w.to(device) for w in original]
         try:
-            q, metadata = block_gpa(staged, size, solver=a.gpa_solver,
-                                    polar_backend=a.gpa_polar_backend,
-                                    objective="weight", progress=progress)
+            q, metadata = block_gpa(staged, size, solver=solver,
+                                    svd_driver=svd_driver, polar_backend=polar_backend,
+                                    objective="weight", progress=progress,
+                                    validation_scope=(layer, key, method),
+                                    expert_chunk_size=chunk_size,
+                                    profile_iterations=(method == "gpafull"))
         except torch.cuda.OutOfMemoryError:
-            if device.type != "cuda":
+            if device.type != "cuda" or requested == "cuda":
                 raise
             del staged
             torch.cuda.empty_cache()
             print(f"[align layer {layer} {key}] CPU fallback: CUDA OOM during GPA", flush=True)
             device = torch.device("cpu")
             staged = original
-            q, metadata = block_gpa(staged, size, solver=a.gpa_solver,
-                                    polar_backend=a.gpa_polar_backend,
-                                    objective="weight", progress=progress)
+            q, metadata = block_gpa(staged, size, solver=solver,
+                                    svd_driver=svd_driver, polar_backend=polar_backend,
+                                    objective="weight", progress=progress,
+                                    validation_scope=(layer, key, method),
+                                    expert_chunk_size=chunk_size,
+                                    profile_iterations=(method == "gpafull"))
         rotations = [None if qi is None else qi.cpu() for qi in q]
         synchronize(device); seconds = time.perf_counter() - started
         aligned = [right_rotate(w, qi).cpu() for w, qi in zip(staged, q)]
         del staged, q
+        metadata["gpu_peak_allocated_bytes"] = (torch.cuda.max_memory_allocated(device)
+            if device.type == "cuda" else 0)
+        gc.collect()
+        memory_after = cuda_memory_state(release_cache=True)
+        metadata["cuda_memory_before"] = memory_before
+        metadata["cuda_memory_after"] = memory_after
+        metadata["requested_device"] = requested
+        print(f"[align layer {layer} {key} {method}] device={device} "
+              f"allocated={memory_after['allocated_bytes']/1024**3:.2f} GiB "
+              f"reserved={memory_after['reserved_bytes']/1024**3:.2f} GiB "
+              f"free={memory_after['free_bytes']/1024**3:.2f} GiB", flush=True)
     finally:
         progress_bar.close()
     return rotations, aligned, metadata, seconds, str(device)
@@ -507,13 +594,14 @@ def _gpa_fit(original, a, method, layer, key):
 
 def align(a, model, cfg):
     for method in a.methods:
+        method_cfg = method_config(cfg, a, method)
         for layer in tqdm(cfg["layers"], desc=f"[align] {method}", unit="layer"):
             directory = a.output_dir / "alignment" / method
             path = directory / f"layer_{layer}.pt"
             metadata_path = directory / f"layer_{layer}_metadata.json"
             rows_path = directory / f"layer_{layer}_metrics.json"
             marker = directory / f"layer_{layer}.complete.json"
-            if a.resume and is_complete(marker, cfg):
+            if a.resume and is_complete(marker, method_cfg):
                 if layer in getattr(a, "heatmap_layers", [0]):
                     for key in PROJECTIONS:
                         _render_cached_heatmaps(a.output_dir / "alignment_matrices" /
@@ -555,7 +643,8 @@ def align(a, model, cfg):
                     seconds += elapsed
                     metadata["projections"][key] = {"device": device_name,
                                                      "seconds": elapsed, "gpa": gpa_metadata}
-                rows.extend(_save_analysis(a, layer, method, key, "after", aligned, fixed))
+                rows.extend(_save_analysis(a, layer, method, key, "after", aligned, fixed,
+                                          reuse_cache=(method != "gpafull")))
                 if method.startswith("gpa"):
                     before_npz = (a.output_dir / "alignment_matrices" / "original" /
                                   f"layer_{layer}" / key / "before" / "matrices.npz")
@@ -579,7 +668,8 @@ def align(a, model, cfg):
             if method == "permutation":
                 del originals
             transforms.update({"format": FORMAT, "layer": layer, "method": method,
-                               "seconds": seconds, "calibration_digest": digest(cfg)})
+                               "seconds": seconds, "calibration_digest": digest(cfg),
+                               "method_digest": digest(method_cfg)})
             devices = sorted({item["device"] for item in metadata["projections"].values()})
             metadata.update({"layer": layer, "method": method, "seconds": seconds,
                              "device": metadata.get("device", ",".join(devices))})
@@ -607,7 +697,7 @@ def align(a, model, cfg):
                         required.append(before_dir / f"{name}.png")
                         if method != "none":
                             required.append(after_dir / f"{name}.png")
-            mark_complete(marker, cfg, required)
+            mark_complete(marker, method_cfg, required)
             _rebuild_alignment_summary(a, cfg)
             report(a, cfg)
             gc.collect()
@@ -686,7 +776,7 @@ def _rebuild_compression_summaries(a, cfg):
             for layer in cfg["layers"]:
                 marker = (a.output_dir / "checkpoints" / method /
                           f"layer_{layer}.complete.json")
-                if is_complete(marker, cfg):
+                if is_complete(marker, method_config(cfg, a, method)):
                     combined.extend(read_csv(a.output_dir / "metrics" / method /
                         f"layer_{layer}" / source_name))
         save_csv(a.output_dir / summary_name, combined)
@@ -699,10 +789,11 @@ def compress(a, model, cfg):
     ffn_rows = read_csv(a.output_dir / "expert_ffn_summary.csv") if a.resume else []
     storage_rows = read_csv(a.output_dir / "storage_summary.csv") if a.resume else []
     for method in a.methods:
+        method_cfg = method_config(cfg, a, method)
         for layer in tqdm(cfg["layers"], desc=f"[compress] {method}", unit="layer"):
             out = a.output_dir / "checkpoints" / method / f"layer_{layer}.pt"
             marker = out.with_suffix(".complete.json")
-            if a.resume and is_complete(marker, cfg):
+            if a.resume and is_complete(marker, method_cfg):
                 continue
             rows = [r for r in rows if not (r["method"] == method and int(r["layer"]) == layer)]
             base_rows = [r for r in base_rows if not (r["method"] == method and int(r["layer"]) == layer)]
@@ -714,6 +805,8 @@ def compress(a, model, cfg):
             transform = torch.load(trans_path, map_location="cpu", weights_only=False)
             if transform["calibration_digest"] != digest(cfg):
                 raise ValueError("alignment cache fingerprint differs")
+            if method == "gpafull" and transform.get("method_digest") != digest(method_cfg):
+                raise ValueError("Full GPA settings differ from alignment cache")
             info = torch.load(a.output_dir / "cache" / "global_calibration" /
                               f"layer_{layer}.pt", map_location="cpu", weights_only=False)
             cal = torch.load(a.output_dir / "cache" / "global_calibration" / "covariance" /
@@ -728,6 +821,7 @@ def compress(a, model, cfg):
             state = {"format": FORMAT, "layer": layer, "method": method,
                      "groups": layer_groups, "bases": {}, "experts": {},
                      "max_rank": max(a.ranks), "config_digest": digest(cfg),
+                     "method_digest": digest(method_cfg),
                      "compression_device": str(device)}
             spectrum = {}
             if torch.cuda.is_available():
@@ -913,7 +1007,7 @@ def compress(a, model, cfg):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text("")
                 metric_paths.append(path)
-            mark_complete(marker, cfg, [out, spath, *metric_paths])
+            mark_complete(marker, method_cfg, [out, spath, *metric_paths])
             _rebuild_compression_summaries(a, cfg)
             report(a, cfg)
             del state, info, cal, held, spectrum
@@ -942,10 +1036,12 @@ def install_dense(model, a, cfg, method, rank):
     from accelerate import cpu_offload
     for layer in tqdm(cfg["layers"], desc=f"[dense] {method} r{rank}", unit="layer"):
         checkpoint = a.output_dir / "checkpoints" / method / f"layer_{layer}.pt"
-        if not is_complete(checkpoint.with_suffix(".complete.json"), cfg):
+        method_cfg = method_config(cfg, a, method)
+        if not is_complete(checkpoint.with_suffix(".complete.json"), method_cfg):
             raise FileNotFoundError(f"incomplete compression checkpoint: {checkpoint}")
         state = torch.load(checkpoint, map_location="cpu", weights_only=False)
-        if state["config_digest"] != digest(cfg) or rank > state["max_rank"]:
+        if (state["config_digest"] != digest(cfg) or rank > state["max_rank"] or
+                (method == "gpafull" and state.get("method_digest") != digest(method_cfg))):
             raise ValueError("checkpoint fingerprint/rank differs")
         block = model.model.layers[layer].mlp
         for i in range(len(block.experts)):
@@ -969,6 +1065,7 @@ def install_dense(model, a, cfg, method, rank):
 
 def _eval_signature(a, cfg, method, rank):
     return {"config_digest": digest(cfg), "method": method, "rank": rank,
+            "method_digest": digest(method_config(cfg, a, method)),
             "tasks": a.task, "eval_limit": a.eval_limit,
             "eval_batch_size": a.eval_batch_size, "evaluation": "dense-bf16-v1"}
 
@@ -1042,13 +1139,28 @@ def report(a, cfg):
         values = [float(r[field]) for r in records if r.get(field) not in (None, "", "None")]
         return sum(values) / len(values) if values else None
 
-    evaluations = {(r["method"], int(r["rank"])): r
-                   for r in read_csv(a.output_dir / "eval_summary.csv")}
-    storage = read_csv(a.output_dir / "storage_summary.csv")
-    compression = read_csv(a.output_dir / "compression_summary.csv")
-    bases = read_csv(a.output_dir / "base_summary.csv")
-    ffn = read_csv(a.output_dir / "expert_ffn_summary.csv")
-    alignment = read_csv(a.output_dir / "alignment_summary.csv")
+    valid_alignment = {(method, layer) for method in a.methods for layer in cfg["layers"]
+        if is_complete(a.output_dir / "alignment" / method /
+                       f"layer_{layer}.complete.json", method_config(cfg, a, method))}
+    valid_compression = {(method, layer) for method in a.methods for layer in cfg["layers"]
+        if is_complete(a.output_dir / "checkpoints" / method /
+                       f"layer_{layer}.complete.json", method_config(cfg, a, method))}
+    def current(records, completed):
+        return [r for r in records if (r["method"], int(r["layer"])) in completed]
+    evaluations = {}
+    for row in read_csv(a.output_dir / "eval_summary.csv"):
+        method, rank = row["method"], int(row["rank"])
+        metrics_path = a.output_dir / "evaluation" / method / f"rank_{rank}" / "eval_metrics.json"
+        if metrics_path.is_file() and json.loads(metrics_path.read_text()).get(
+                "request_signature") == _eval_signature(a, cfg, method, rank):
+            evaluations[(method, rank)] = row
+    storage = current(read_csv(a.output_dir / "storage_summary.csv"), valid_compression)
+    compression = current(read_csv(a.output_dir / "compression_summary.csv"), valid_compression)
+    bases = current(read_csv(a.output_dir / "base_summary.csv"), valid_compression)
+    ffn = current(read_csv(a.output_dir / "expert_ffn_summary.csv"), valid_compression)
+    alignment = [r for r in read_csv(a.output_dir / "alignment_summary.csv")
+                 if r["method"] == "original" or
+                 (r["method"], int(r["layer"])) in valid_alignment]
     group_stats = read_csv(a.output_dir / "group_statistics.csv")
     compression_fields = ("residual_norm_ratio", "energy_retention",
         "svd_truncation_relative_original", "theoretical_weight_relative_l2_fp32",
@@ -1241,7 +1353,7 @@ def main(argv=None):
         calibrate(a, None, None, cfg)
         report(a, cfg)
     if a.mode in ("align", "compress", "sweep"):
-        model, tokenizer = load_model(a.model_path, model_load_fraction(a))
+        model = load_staging_model(a.model_path)
         if validate_model(model) != spec:
             raise ValueError("loaded model architecture differs from config")
     if a.mode in ("align", "sweep"):

@@ -1065,10 +1065,21 @@ records objective loss, convergence, iterations, iteration history, and
 CKA/singular-value invariance checks.
 
 Alignment timing includes weight staging and fitting, with CUDA synchronized
-at the boundaries; diagnostics and file writes are excluded. On a 16GB GPU,
-`--workspace-gpu-gib 6` reserves room for GPA/SVD by CPU-offloading part of
-the original model. Projection weights and permutations are staged to GPU as
-needed. Any CPU fallback is printed and its device recorded. Compression uses
+at the boundaries; diagnostics and file writes are excluded. Alignment and
+compression load model weights on CPU, then stage only the current projection
+or compression workspace on GPU. `--workspace-gpu-gib` remains accepted by the
+existing CLI; CPU staging now leaves the whole available GPU for these stages.
+Cached CUDA allocations are returned before device selection and after
+each GPA projection; allocated, reserved, and free memory are logged separately.
+`--full-gpa-device cuda` requires CUDA and raises an error instead of falling
+back to CPU. `auto` reports any CPU fallback. Full GPA keeps the legacy
+row-normalized objective and anchor center. Its SVD driver (`gesvdj`, `gesvd`,
+or `auto`) and expert chunk size (`1,4,8,16,64`) can be selected independently;
+each iteration updates the center only after all chunks finish. The default is
+legacy SVD with `gesvdj` and chunk 64. Full GPA tuning has a method-specific
+fingerprint: changing it invalidates only Full GPA alignment, compression, and
+evaluation, while completed calibration, grouping, none, permutation, and
+gpa256 stages remain reusable. Compression uses
 exact FP32 residual SVD and stores BF16 bases/factors; GPA rotations remain
 FP32. `storage_summary.csv` counts rank-specific stored tensor bytes, while
 `checkpoint_file_bytes` is the actual max-rank `.pt` file size. Theoretical
@@ -1090,12 +1101,31 @@ as part of this implementation.
   --model-path ~/models/OLMoE-1B-7B-0125-Instruct \
   --mode sweep --layers all \
   --methods none,permutation,gpa256,gpafull \
-  --ranks 0,64,128,256,512 \
-  --workspace-gpu-gib 6 --heatmap-layers 0,8,15 \
+  --ranks 256 \
+  --heatmap-layers 0,8,15 \
   --exact-svd-check-layers 0 \
+  --full-gpa-solver legacy --full-gpa-polar-backend svd \
+  --full-gpa-svd-driver gesvdj --full-gpa-expert-chunk-size 8 \
+  --full-gpa-device cuda \
   --output-dir results/global_expert_alignment/olmoe_instruct_v2 \
   --task arc_easy,arc_challenge --eval-batch-size 16 --resume
 ```
+
+Single-layer, real-weight Full GPA SVD benchmark (no calibration or evaluation):
+
+```bash
+.venv/bin/python scripts/QJL/benchmark_global_gpa.py \
+  --model-path ~/models/OLMoE-1B-7B-0125-Instruct \
+  --layer 0 --projection gate --iterations 2 --device cuda \
+  --drivers gesvdj,gesvd,auto --chunk-sizes 1,4,8,16,64 \
+  --workspace-gpu-gib 10 \
+  --output-dir results/global_gpa_benchmark/olmoe_layer0_gate
+```
+
+`summary.csv` records total/iteration time, peak GPU allocation, objective,
+orthogonality, and aligned-weight similarity against the first configuration.
+`iterations.csv` records per-iteration time and GPU memory. The benchmark uses
+the actual layer weights but does not write alignment or compression caches.
 
 ### Independent stages and resume
 
@@ -1104,7 +1134,7 @@ for every stage. The `--resume` flag validates the manifest and skips completed
 layer checkpoints or evaluations.
 
 ```bash
-COMMON="--model-path $HOME/models/OLMoE-1B-7B-0125-Instruct --layers all --methods none,permutation,gpa256,gpafull --ranks 0,64,128,256,512 --workspace-gpu-gib 6 --heatmap-layers 0,8,15 --exact-svd-check-layers 0 --output-dir results/global_expert_alignment/olmoe_instruct_v2 --resume"
+COMMON="--model-path $HOME/models/OLMoE-1B-7B-0125-Instruct --layers all --methods none,permutation,gpa256,gpafull --ranks 256 --full-gpa-solver legacy --full-gpa-polar-backend svd --full-gpa-svd-driver gesvdj --full-gpa-expert-chunk-size 8 --full-gpa-device cuda --heatmap-layers 0,8,15 --exact-svd-check-layers 0 --output-dir results/global_expert_alignment/olmoe_instruct_v2 --resume"
 .venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode calibrate $COMMON
 .venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode align $COMMON
 .venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode group $COMMON

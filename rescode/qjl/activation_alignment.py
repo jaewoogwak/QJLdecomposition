@@ -1,6 +1,7 @@
 """Block-wise row-normalized orthogonal alignment for activation bundles."""
 import itertools
 import math
+import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -192,7 +193,8 @@ def _activation_simple_gpa(weights, covariances, block_size, max_iterations,
 def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
               tol=ALIGNMENT_TOL, solver="legacy", svd_driver="gesvdj",
               polar_backend="svd", validation_scope=None, *,
-              objective="weight", covariances=None, progress=None):
+              objective="weight", covariances=None, progress=None,
+              expert_chunk_size=None, profile_iterations=False):
     """Fit FP32 block GPA, using an identity-padded final partial block."""
     if len(weights) < 2 or block_size < 1 or max_iterations < 1 or tol < 0:
         raise ValueError("invalid alignment group, block size or iteration count")
@@ -200,6 +202,9 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
         raise ValueError(f"unknown GPA solver: {solver}")
     if objective not in ("weight", "activation-simple"):
         raise ValueError(f"unknown GPA objective: {objective}")
+    if expert_chunk_size is not None and (expert_chunk_size < 1 or
+            solver != "legacy" or polar_backend != "svd" or objective != "weight"):
+        raise ValueError("expert chunks require legacy weight GPA with SVD polar backend")
     m, n = weights[0].shape
     if any(w.shape != (m, n) for w in weights):
         raise ValueError("alignment weights must have the same shape")
@@ -278,6 +283,7 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
     hybrid_nonreduced_svd_count = 0
     hybrid_completion_svd_count = 0
     iteration_history = []
+    iteration_profile = []
     block_start = 0
     for z in groups:
         block_index = block_start // b
@@ -309,10 +315,15 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
         converged = False
         relative_change = None
         for iteration in range(max_iterations):
-            cross = z_work.transpose(-1, -2) @ center
+            iteration_started = time.perf_counter() if profile_iterations else None
+            cross = (z_work.transpose(-1, -2) @ center
+                     if expert_chunk_size is None else None)
             driver = svd_driver
             if driver == "auto":
-                driver, metadata = choose_svd_driver(cross, scope=(validation_scope, reduced))
+                sample_cross = (cross if cross is not None else
+                    z_work[:min(expert_chunk_size, len(weights))].transpose(-1, -2) @ center)
+                driver, metadata = choose_svd_driver(sample_cross,
+                    scope=(validation_scope, reduced))
                 driver_metadata.update(metadata)
             structurally_rank_deficient = (polar_backend == "qdwh" and not reduced and
                                            cross.shape[-1] > m)
@@ -321,7 +332,24 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
             # numerically different factor changes the outer GPA trajectory.
             actual_backend = ("svd" if structurally_rank_deficient or
                               (solver == "qr-hybrid" and not reduced) else polar_backend)
-            q, polar_metadata = polar_factor(cross, driver, actual_backend)
+            if expert_chunk_size is None:
+                q, polar_metadata = polar_factor(cross, driver, actual_backend)
+                aligned = z_work @ q
+                center = aligned.mean(0)
+            else:
+                # Every expert sees the same center within this outer iteration.
+                # Only after all polar factors are fitted is the center updated.
+                pieces = []
+                center_sum = torch.zeros_like(center)
+                for lo in range(0, len(weights), expert_chunk_size):
+                    zi = z_work[lo:lo + expert_chunk_size]
+                    qi, _ = polar_factor(zi.transpose(-1, -2) @ center,
+                                         driver, actual_backend)
+                    pieces.append(qi)
+                    center_sum.add_((zi @ qi).sum(0))
+                q = torch.cat(pieces, dim=0)
+                center = center_sum / len(weights)
+                polar_metadata = {"gpa_qdwh_fallback_count": 0}
             if solver == "qr-hybrid" and not reduced and polar_backend == "qdwh":
                 hybrid_nonreduced_svd_count += cross.numel() // (cross.shape[-1] ** 2)
             if structurally_rank_deficient:
@@ -332,8 +360,6 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
             qdwh_fallbacks += polar_metadata.get("gpa_qdwh_fallback_count", 0)
             for reason in polar_metadata.get("gpa_qdwh_fallback_reasons", ()):
                 qdwh_reasons[reason] = qdwh_reasons.get(reason, 0) + 1
-            aligned = z_work @ q
-            center = aligned.mean(0)
             # Orthogonality preserves ||z||_F. This is exactly the same GPA
             # objective without materializing the large centered tensor.
             loss = float(1. - z.shape[0] * center.square().sum() / block_total)
@@ -352,6 +378,16 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
                                       "activation_alignment_loss": (None if block_activation_loss is None
                                                                    else float(block_activation_loss[j]))}
                                      for j in range(block_count))
+            if profile_iterations:
+                iteration_profile.append({"block": block_index,
+                    "iteration": iteration + 1,
+                    "seconds": time.perf_counter() - iteration_started,
+                    "gpu_allocated_bytes": (torch.cuda.memory_allocated(z.device)
+                                            if z.is_cuda else 0),
+                    "gpu_reserved_bytes": (torch.cuda.memory_reserved(z.device)
+                                           if z.is_cuda else 0),
+                    "gpu_peak_allocated_bytes": (torch.cuda.max_memory_allocated(z.device)
+                                                 if z.is_cuda else 0)})
             if progress is not None:
                 progress(block_index, iteration + 1, block_count, max_iterations)
             if previous is not None:
@@ -410,6 +446,8 @@ def block_gpa(weights, block_size, max_iterations=ALIGNMENT_MAX_ITERATIONS,
         "alignment_converged": converged_all,
         "alignment_activation_loss": activation_loss,
         "alignment_iteration_history": iteration_history,
+        "alignment_iteration_profile": iteration_profile,
+        "gpa_expert_chunk_size": expert_chunk_size,
         "gpa_solver_used": (solver if any("qr_reduced" in x for x in solver_reasons)
                             else "legacy"),
         "gpa_completion": ("final_full_svd" if solver == "qr-hybrid" and

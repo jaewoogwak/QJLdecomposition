@@ -105,6 +105,60 @@ def test_gpa_progress_callback_keeps_solution():
     torch.testing.assert_close(actual[1], expected[1])
 
 
+def test_full_gpa_expert_chunks_preserve_fixed_center_solution():
+    torch.manual_seed(42)
+    matrices = [torch.randn(12, 8) for _ in range(7)]
+    baseline, old = block_gpa(matrices, 8, max_iterations=3, tol=0)
+    for chunk in (1, 4, 8, 16, 64):
+        rotations, metrics = block_gpa(matrices, 8, max_iterations=3, tol=0,
+            expert_chunk_size=chunk, profile_iterations=True)
+        assert len(metrics["alignment_iteration_profile"]) == 3
+        assert abs(metrics["alignment_gpa_loss"] - old["alignment_gpa_loss"]) < 1e-6
+        for matrix, q, reference_q in zip(matrices, rotations, baseline):
+            torch.testing.assert_close(right_rotate(matrix, q),
+                                       right_rotate(matrix, reference_q),
+                                       atol=2e-5, rtol=2e-5)
+            if q is not None:
+                torch.testing.assert_close(q[0].T @ q[0], torch.eye(8),
+                                           atol=2e-5, rtol=2e-5)
+
+
+def test_full_gpa_fingerprint_is_method_specific(tmp_path):
+    cfg = {"gpa_solver": "legacy", "gpa_polar_backend": "svd", "seed": 7}
+    args = SimpleNamespace(full_gpa_svd_driver="gesvdj",
+        full_gpa_expert_chunk_size=64, full_gpa_device="auto",
+        full_gpa_solver=None, full_gpa_polar_backend=None,
+        task="arc_easy", eval_limit=0, eval_batch_size=16)
+    artifact = tmp_path / "alignment.pt"
+    artifact.write_bytes(b"ready")
+    for method in ("none", "permutation", "gpa256", "gpafull"):
+        runner.mark_complete(tmp_path / f"{method}.json",
+                             runner.method_config(cfg, args, method), [artifact])
+    old_eval = runner._eval_signature(args, cfg, "gpafull", 256)
+    args.full_gpa_expert_chunk_size = 8
+    args.full_gpa_svd_driver = "gesvd"
+    for method in ("none", "permutation", "gpa256"):
+        assert runner.is_complete(tmp_path / f"{method}.json",
+                                  runner.method_config(cfg, args, method))
+    assert not runner.is_complete(tmp_path / "gpafull.json",
+                                  runner.method_config(cfg, args, "gpafull"))
+    assert old_eval != runner._eval_signature(args, cfg, "gpafull", 256)
+
+
+def test_cpu_weight_staging_loads_real_parameters(tmp_path):
+    cfg = OlmoeConfig(vocab_size=64, hidden_size=16, intermediate_size=24,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4,
+        num_experts=4, num_experts_per_tok=2, max_position_embeddings=64,
+        use_cache=False)
+    original = OlmoeForCausalLM(cfg).eval().to(torch.bfloat16)
+    original.save_pretrained(tmp_path, safe_serialization=True)
+    staged = runner.load_staging_model(tmp_path)
+    assert all(p.device.type == "cpu" and not p.is_meta for p in staged.parameters())
+    expected = original.model.layers[0].mlp.experts[2].gate_proj.weight
+    actual = runner.read_weights(staged, 0, "gate", {"model_path": str(tmp_path)})[2]
+    torch.testing.assert_close(actual, expected.float())
+
+
 def test_similarity_cka_and_singular_invariant_under_right_rotation():
     original = weights()[:2]
     aligned, rotations, _ = align_layer(original, "gpa", block_size=2)
@@ -150,6 +204,22 @@ def test_representative_randomized_svd_check_and_cached_heatmaps(tmp_path):
     assert runner._save_analysis(args, 0, "original", "gate", "before", pair,
                                  sum(pair) / len(pair)) == rows
     assert (root / "cka.png").is_file()
+
+
+def test_changed_full_gpa_rewrites_after_diagnostics(tmp_path):
+    args = SimpleNamespace(output_dir=tmp_path, resume=True, singular_top_k=2,
+                           heatmap_layers=[], exact_svd_check_layers=[])
+    original = [z["gate"] for z in weights()[:2]]
+    runner._save_analysis(args, 0, "gpafull", "gate", "after", original,
+                          sum(original) / 2)
+    path = tmp_path / "alignment_matrices/gpafull/layer_0/gate/after/matrices.npz"
+    with np.load(path) as data:
+        before = data["cosine"].copy()
+    changed = [original[0], torch.randn_like(original[1])]
+    runner._save_analysis(args, 0, "gpafull", "gate", "after", changed,
+                          sum(changed) / 2, reuse_cache=False)
+    with np.load(path) as data:
+        assert not np.array_equal(before, data["cosine"])
 
 
 def test_zero_frequency_and_rank_zero():
@@ -215,6 +285,9 @@ def test_manifest_resume_and_cache_fingerprint(tmp_path):
 def test_work_device_reports_cpu_fallback(capsys):
     assert runner.work_device(10**20, stage="synthetic").type == "cpu"
     assert "CPU fallback" in capsys.readouterr().out
+    assert runner.work_device(0, requested="cpu").type == "cpu"
+    with pytest.raises((MemoryError, RuntimeError)):
+        runner.work_device(10**20, requested="cuda")
 
 
 def test_observer_resume_replays_completed_hidden_when_observer_missing(tmp_path):
@@ -340,6 +413,13 @@ def test_synthetic_stage_resume_and_checkpoint(tmp_path, monkeypatch, kind):
     assert any("alignment_before_cosine" in r and "all_energy_retention" in r for r in summary)
     assert any(any(k.startswith("group_size_") for k in r) for r in summary)
     assert "## Group-size means" in (tmp_path / "SUMMARY.md").read_text()
+    args.full_gpa_expert_chunk_size = 8
+    runner.report(args, cfg)
+    changed_summary = runner.read_csv(tmp_path / "summary.csv")
+    assert not next(r for r in changed_summary if r["method"] == "gpafull" and
+                    int(r["rank"]) == 0).get("total_bytes")
+    assert next(r for r in changed_summary if r["method"] == "gpa256" and
+                int(r["rank"]) == 0).get("total_bytes")
     model = model.to(torch.bfloat16)
     expected = deepcopy(model)
     block = expected.model.layers[0].mlp
