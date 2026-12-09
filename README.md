@@ -1013,3 +1013,92 @@ The source code includes work derived from ResCode and its dependencies.
 Retain the included [MIT license](LICENSE) and any file-level notices when
 redistributing it. The original documentation lists additional upstream
 attributions.
+
+## Global expert alignment and FP32 decomposition (`alignment` branch)
+
+`scripts/QJL/run_global_expert_alignment.py` is an independent experiment for
+Qwen1.5-MoE-A2.7B-Chat and OLMoE-1B-7B-0125-Instruct. It does not use Gaussian
+projection, binary sketches, bit flipping, or the activation bundle compressor.
+It reuses the model adapter, local snapshot loader, layerwise routed covariance
+collector, GPA solver, and lm-eval entry point. Existing `run_activation_bundle.py`
+commands retain their behavior.
+
+The [MC-SMoE implementation](https://github.com/UNITES-Lab/MC-SMoE/blob/main/mcsmoe/merging/permutation.py)
+uses Hungarian weight matching on the input projection and optionally the output
+projection of a two-matrix Switch expert. For SwiGLU this experiment maximizes
+`<Gate_ref,Gate_target> + <Up_ref,Up_target> + <Down_ref,Down_target>` per neuron.
+The resulting single permutation reorders Gate/Up rows and Down columns, so
+expert output is unchanged. Expert 0 is the fixed reference. GPA calls the
+existing row-normalized, weight-objective `block_gpa` once per projection over
+**all** experts in the layer. `gpa256` uses 256-column blocks; `gpafull` uses
+that projection's complete input width. GPA inference uses `(S + AB)Qᵀx`.
+
+Following [HC-SMoE's grouping code](https://github.com/wazenmai/HC-SMoE/blob/main/hcsmoe/merging/grouping_qwen.py),
+calibration evaluates **every expert on the same MoE layer inputs**, averages
+its outputs over valid tokens, and separately counts actual router top-k
+assignments. Euclidean distance with average-linkage clustering forms 30
+Qwen or 32 OLMoE groups per layer, with no group-size constraint. The grouping
+and frequencies are cached once from the original model and shared across
+alignment methods. A group with zero total frequency uses an unweighted mean;
+singletons store their original BF16 weights and no residual or rotation.
+
+Calibration defaults to 32 C4 train sequences of exactly 2048 tokens and 8
+separate C4 validation sequences of the same length. Original routed router,
+shared expert, and top-k behavior are retained. The cache fingerprint includes
+model revision/shard identity, architecture, token settings, alignment solver,
+methods, ranks, and grouping settings. Use a separate output directory when any
+of these settings change.
+
+Alignment diagnostics use matrix rows as the sample axis for centered linear
+CKA. Singular-vector alignment is `||U_i[:, :k]ᵀU_j[:, :k]||²/k` for left vectors,
+with the analogous expression for right vectors. Full SVD is used when the
+matrix's largest dimension is at most 512; larger matrices use a deterministic
+rank-`k+8` randomized SVD for this *diagnostic only*. Distances to the fixed
+original-expert center and the method's own center are reported separately.
+Alignment time synchronizes CUDA immediately around the alignment operation;
+weight transfers, diagnostics, and file writes are excluded. Compression uses
+exact FP32 residual SVD and stores BF16 bases/factors; GPA rotations remain
+FP32. `storage_summary.csv` counts rank-specific stored tensor bytes, while
+`checkpoint_file_bytes` is the actual max-rank `.pt` file size.
+
+Evaluation reconstructs dense BF16 expert weights layer by layer and uses the
+native MoE forward. The routed-expert BPW and compression ratio count the
+compressed representation, **not** the dense evaluation model; evaluation GPU
+memory/time describes the dense evaluation only. CPU offload is retained for
+originally offloaded expert modules. Full pretrained runs have not been made
+as part of this implementation.
+
+### OLMoE full experiment
+
+```bash
+.venv/bin/python scripts/QJL/run_global_expert_alignment.py \
+  --model-path ~/models/OLMoE-1B-7B-0125-Instruct \
+  --mode sweep --layers all \
+  --methods none,permutation,gpa256,gpafull \
+  --ranks 0,64,128,256,512 \
+  --output-dir results/global_expert_alignment/olmoe_instruct \
+  --task arc_easy,arc_challenge --eval-batch-size 16 --resume
+```
+
+### Independent stages and resume
+
+Use the same model, output directory, methods, ranks, and calibration options
+for every stage. The `--resume` flag validates the manifest and skips completed
+layer checkpoints or evaluations.
+
+```bash
+COMMON="--model-path $HOME/models/OLMoE-1B-7B-0125-Instruct --layers all --methods none,permutation,gpa256,gpafull --ranks 0,64,128,256,512 --output-dir results/global_expert_alignment/olmoe_instruct --resume"
+.venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode calibrate $COMMON
+.venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode align $COMMON
+.venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode group $COMMON
+.venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode compress $COMMON
+.venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode eval $COMMON
+.venv/bin/python scripts/QJL/run_global_expert_alignment.py --mode report $COMMON
+```
+
+`--mode sweep --skip-eval` stops after compression and reporting. Results include
+`config.json`, `manifest.json`, calibration/group/alignment/base/compression/
+expert FFN/storage/evaluation CSV files, per-layer `alignment_matrices/` PNG and
+NPZ files, `residual_spectrum/` NPZ files, per-layer checkpoints under
+`checkpoints/`, and `SUMMARY.md`. Generated tensors are under ignored `results/`
+and are not intended for Git.

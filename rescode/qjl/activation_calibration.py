@@ -91,6 +91,7 @@ class RoutedLayerCovariance:
         self.block = block
         self.n_experts = len(block.experts)
         self.profile = profile
+        self.paused = False
         self.mask = None
         self.selected = None
         self.sums = {"gate": {}, "down": {}}
@@ -109,6 +110,8 @@ class RoutedLayerCovariance:
         self.selected = None
 
     def _router_hook(self, _module, _inputs, logits):
+        if self.paused:
+            return
         self.mask = self.mask.to(logits.device)
         selected = torch.topk(torch.softmax(logits.float(), dim=-1),
                               self.block.top_k, dim=-1).indices
@@ -124,6 +127,8 @@ class RoutedLayerCovariance:
 
     def _input_hook(self, expert_id, projection):
         def hook(_module, inputs):
+            if self.paused:
+                return
             if self.selected is None:
                 raise RuntimeError("expert input arrived before router output")
             _, token = torch.where(self.selected.T == expert_id)
@@ -221,7 +226,7 @@ def _disk_hidden_paths(directory, count):
 
 @torch.no_grad()
 def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="auto",
-                      resume=False, profile=False, progress=print):
+                      resume=False, profile=False, progress=print, observer=None):
     """Process every batch through layer 0, then layer 1, and so on.
 
     Completed covariance files are never recomputed on resume. In-memory
@@ -261,6 +266,10 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
                 continue
             collector = (RoutedLayerCovariance(layer.mlp, profile=profile)
                          if layer_idx in selected and not completed_cov else None)
+            observed_input = []
+            handle = (layer.mlp.register_forward_pre_hook(
+                lambda _module, inputs: observed_input.append(inputs[0].detach()))
+                if observer is not None and layer_idx in selected else None)
             if mode == "disk":
                 shutil.rmtree(output_dir, ignore_errors=True)
                 output_dir.mkdir(parents=True)
@@ -293,6 +302,17 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
                                    output_attentions=False, output_router_logits=False,
                                    use_cache=False, cache_position=cache_position,
                                    position_embeddings=position_embeddings)[0].detach()
+                    if handle is not None:
+                        if len(observed_input) != 1:
+                            raise RuntimeError("expected exactly one MoE input per decoder batch")
+                        if collector is not None:
+                            collector.paused = True
+                        try:
+                            observer(layer_idx, split, layer.mlp, observed_input.pop(),
+                                     batch["attention_mask"])
+                        finally:
+                            if collector is not None:
+                                collector.paused = False
                     if profile and device.type == "cuda":
                         torch.cuda.synchronize(device)
                     forward_seconds += time.perf_counter() - started
@@ -336,6 +356,8 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
             finally:
                 if collector is not None:
                     collector.close()
+                if handle is not None:
+                    handle.remove()
             if mode == "disk" and layer_idx > 0:
                 # The preceding shard is no longer needed after this split's
                 # next layer has completed and its output is durable.
