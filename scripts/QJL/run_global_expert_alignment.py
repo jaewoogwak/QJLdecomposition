@@ -79,12 +79,14 @@ def digest(value):
 
 def args_parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--mode", choices=("calibrate", "align", "group", "compress", "eval", "report", "sweep"), required=True)
+    p.add_argument("--mode", choices=("calibrate", "align", "group", "compress", "eval", "report", "sweep", "extend-ranks"), required=True)
     p.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
     p.add_argument("--output-dir", type=Path, default=Path("results/global_expert_alignment"))
     p.add_argument("--layers", default="all")
     p.add_argument("--methods", default=",".join(METHODS))
     p.add_argument("--ranks", default="0,64,128,256,512")
+    p.add_argument("--additional-ranks", default="",
+                   help="Residual ranks to reconstruct from existing max-rank checkpoints")
     p.add_argument("--calibration-size", type=int, default=32)
     p.add_argument("--heldout-size", type=int, default=8)
     p.add_argument("--max-length", type=int, default=2048)
@@ -134,6 +136,12 @@ def args_parse(argv=None):
         p.error("eval tag must contain only letters, digits, hyphens, or underscores")
     if a.eval_tag and a.mode != "eval":
         p.error("eval tag is supported only in eval mode")
+    try:
+        a.additional_ranks = sorted({int(x) for x in a.additional_ranks.split(",") if x.strip()})
+    except ValueError:
+        p.error("additional ranks must be comma-separated nonnegative integers")
+    if a.mode == "extend-ranks" and (not a.additional_ranks or min(a.additional_ranks) < 0):
+        p.error("extend-ranks requires --additional-ranks with nonnegative values")
     return a
 
 
@@ -1029,6 +1037,195 @@ def compress(a, model, cfg):
     report(a, cfg)
 
 
+def _rank_extension_root(a):
+    return a.output_dir / "rank_extensions"
+
+
+def _rank_extension_config(cfg, ranks):
+    return {"format": f"{FORMAT}-rank-extension-v1",
+            "base_config_digest": digest(cfg), "source_max_rank": max(cfg["ranks"]),
+            "additional_ranks": ranks}
+
+
+def _rebuild_rank_extension_summaries(a, cfg, extension):
+    root = _rank_extension_root(a)
+    for filename, summary_name in (("compression.csv", "compression_summary.csv"),
+                                   ("ffn.csv", "expert_ffn_summary.csv"),
+                                   ("storage.csv", "storage_summary.csv")):
+        rows = []
+        for method in cfg["methods"]:
+            for layer in cfg["layers"]:
+                marker = root / "metrics" / method / f"layer_{layer}.complete.json"
+                if is_complete(marker, extension):
+                    rows.extend(read_csv(root / "metrics" / method /
+                                         f"layer_{layer}" / filename))
+        save_csv(root / summary_name, rows)
+
+
+def _evaluate_rank_extensions(a, cfg, ranks):
+    root = _rank_extension_root(a)
+    summary_path = root / "eval_summary.csv"
+    rows = {(row["method"], int(row["rank"])): row
+            for row in read_csv(summary_path)}
+    original_tag = a.eval_tag
+    a.eval_tag = "rank_extensions"
+    try:
+        for method in cfg["methods"]:
+            for rank in ranks:
+                payload = _eval_one(a, cfg, method, rank)
+                summary = payload["task_summary"]
+                row = {"method": method, "rank": rank,
+                       "average_accuracy": summary["avg"],
+                       "average_acc_norm": summary["avg_norm"],
+                       "evaluation_seconds": payload["evaluation_seconds"],
+                       **payload["storage"]}
+                for task, acc, norm in summary["tasks"]:
+                    row[f"{task}_acc"] = acc
+                    row[f"{task}_acc_norm"] = norm
+                rows[(method, rank)] = row
+                save_csv(summary_path, [rows[key] for key in sorted(rows)])
+    finally:
+        a.eval_tag = original_tag
+
+
+def extend_ranks(a, model, cfg, methods, layers, ranks):
+    """Measure lower ranks by slicing existing BF16 factors; never fit an SVD."""
+    root = _rank_extension_root(a)
+    extension = _rank_extension_config(cfg, ranks)
+    root.mkdir(parents=True, exist_ok=True)
+    check_manifest(root / "manifest.json", extension, a.resume)
+    for method in methods:
+        method_cfg = method_config(cfg, a, method)
+        for layer in tqdm(layers, desc=f"[extend-ranks] {method}", unit="layer"):
+            metrics_dir = root / "metrics" / method / f"layer_{layer}"
+            marker = metrics_dir.with_suffix(".complete.json")
+            if a.resume and is_complete(marker, extension):
+                continue
+            checkpoint = a.output_dir / "checkpoints" / method / f"layer_{layer}.pt"
+            if not is_complete(checkpoint.with_suffix(".complete.json"), method_cfg):
+                raise FileNotFoundError(f"source checkpoint is incomplete or settings differ: {checkpoint}")
+            state = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            if (state["config_digest"] != digest(cfg) or
+                    state["method_digest"] != digest(method_cfg) or
+                    any(rank > state["max_rank"] for rank in ranks)):
+                raise ValueError(f"source checkpoint fingerprint/rank differs: {checkpoint}")
+            spectrum_path = a.output_dir / "residual_spectrum" / method / f"layer_{layer}.npz"
+            if not spectrum_path.is_file():
+                raise FileNotFoundError(f"source residual spectrum is missing: {spectrum_path}")
+            info = torch.load(a.output_dir / "cache" / "global_calibration" /
+                              f"layer_{layer}.pt", map_location="cpu", weights_only=False)
+            cal = torch.load(a.output_dir / "cache" / "global_calibration" / "covariance" /
+                             f"calibration_layer_{layer}.pt", map_location="cpu", weights_only=False)
+            held = torch.load(a.output_dir / "cache" / "global_calibration" / "covariance" /
+                              f"heldout_layer_{layer}.pt", map_location="cpu", weights_only=False)
+            if not {"calibration", "heldout"}.issubset(info.get("samples", {})):
+                raise ValueError(f"expert FFN samples are missing for layer {layer}")
+            transform = (torch.load(a.output_dir / "alignment" / method /
+                                    f"layer_{layer}.pt", map_location="cpu", weights_only=False)
+                         if method == "permutation" else None)
+            existing = {(row["projection"], int(row["expert"])): row for row in
+                        read_csv(a.output_dir / "metrics" / method / f"layer_{layer}" /
+                                 "compression.csv") if int(row["rank"]) == state["max_rank"]}
+            rows, ffn_rows, storage_rows = [], [], []
+            block = model.model.layers[layer].mlp
+            started = time.perf_counter()
+            with np.load(spectrum_path) as spectra, torch.inference_mode():
+                for expert in tqdm(range(len(block.experts)), desc=f"[extend] layer {layer} {method}",
+                                   leave=False):
+                    original = {key: materialize_expert_weight(block, layer, expert, key,
+                        {"model_path": str(cfg["model_path"])}, torch.device("cpu")).float()
+                        for key in PROJECTIONS}
+                    for key in PROJECTIONS:
+                        part = state["experts"][expert][key]
+                        group = part["group"]
+                        if part["singleton"]:
+                            energy, source_ratio = None, 0.0
+                        else:
+                            spectrum_key = f"{key}_{expert}"
+                            if spectrum_key not in spectra:
+                                raise KeyError(f"missing {spectrum_key} in {spectrum_path}")
+                            energy = torch.from_numpy(spectra[spectrum_key]).float().square()
+                            source_ratio = float(existing[(key, expert)]["residual_norm_ratio"])
+                        for rank in ranks:
+                            estimated = reconstruct_projection(state, key, expert, rank)
+                            if not part["singleton"]:
+                                estimated = _original_neuron_coordinates(
+                                    estimated, key, method, transform, expert)
+                            if energy is None:
+                                retention, truncation = 1.0, 0.0
+                            else:
+                                retention = float(energy[:rank].sum() /
+                                                  energy.sum().clamp_min(1e-30))
+                                truncation = float(torch.sqrt(energy[rank:].sum()) /
+                                    torch.linalg.vector_norm(original[key]).clamp_min(1e-30))
+                            weight_error = _relative(estimated, original[key])
+                            calibration_error = _output_error(original[key], estimated,
+                                cal["experts"][expert][key]["covariance"])
+                            heldout_error = _output_error(original[key], estimated,
+                                held["experts"][expert][key]["covariance"])
+                            rows.append({"method": method, "layer": layer, "projection": key,
+                                "group": group, "group_size": len(state["groups"][group]),
+                                "expert": expert, "rank": rank,
+                                "source_checkpoint_rank": state["max_rank"],
+                                "fp32_theoretical_status": "N/A: BF16 checkpoint slice",
+                                "residual_norm_ratio": source_ratio,
+                                "energy_retention": retention,
+                                "svd_truncation_relative_original": truncation,
+                                "final_weight_relative_l2": weight_error,
+                                "final_weight_relative_l2_bf16": weight_error,
+                                "final_calibration_l2": calibration_error,
+                                "final_calibration_l2_bf16": calibration_error,
+                                "final_heldout_l2": heldout_error,
+                                "final_heldout_l2_bf16": heldout_error})
+                    base_state = {"bases": state["bases"], "experts": state["experts"]}
+                    for split in ("calibration", "heldout"):
+                        x = info["samples"][split].float()
+                        target = expert_output(original, x)
+                        base = compressed_expert_output(base_state, expert, 0, x)
+                        base_error = _relative(base, target)
+                        for rank in ranks:
+                            estimate = (base if rank == 0 else
+                                        compressed_expert_output(base_state, expert, rank, x))
+                            ffn_rows.append({"method": method, "layer": layer,
+                                "group": state["experts"][expert]["gate"]["group"],
+                                "group_size": len(state["groups"][state["experts"][expert]["gate"]["group"]]),
+                                "expert": expert, "split": split, "rank": rank,
+                                "base_ffn_relative_l2": base_error,
+                                "final_ffn_relative_l2": _relative(estimate, target)})
+            original_count = int(sum(np.prod(shape) for shape in
+                cfg["architecture"]["projection_shapes"].values()) *
+                cfg["architecture"]["num_experts"])
+            seconds = time.perf_counter() - started
+            for rank in ranks:
+                sizes = storage_bytes(state, rank)
+                storage_rows.append({"method": method, "layer": layer, "rank": rank,
+                    **sizes, "original_routed_bytes": original_count * 2,
+                    "checkpoint_file_bytes": 0,
+                    "source_checkpoint_file_bytes": checkpoint.stat().st_size,
+                    "effective_bpw": sizes["total_bytes"] * 8 / original_count,
+                    "compression_ratio": original_count * 2 / sizes["total_bytes"],
+                    "compression_seconds": 0.0,
+                    "extension_metrics_seconds": seconds,
+                    "peak_gpu_allocated_bytes": 0, "execution_device": "cpu"})
+            metrics_dir.mkdir(parents=True, exist_ok=True)
+            paths = []
+            for filename, records in (("compression.csv", rows), ("ffn.csv", ffn_rows),
+                                      ("storage.csv", storage_rows)):
+                path = metrics_dir / filename
+                save_csv(path, records)
+                paths.append(path)
+            mark_complete(marker, extension, paths)
+            del state, info, cal, held, transform
+            gc.collect()
+    _rebuild_rank_extension_summaries(a, cfg, extension)
+    complete = all(is_complete(root / "metrics" / method /
+                    f"layer_{layer}.complete.json", extension)
+                   for method in cfg["methods"] for layer in cfg["layers"])
+    if not complete:
+        print("[extend-ranks] partial metrics saved; resume all layers before evaluation", flush=True)
+    return complete
+
+
 class DenseExpert(nn.Module):
     def __init__(self, weights):
         super().__init__()
@@ -1113,7 +1310,10 @@ def _eval_one(a, cfg, method, rank):
         cfg["architecture"]["num_experts"] * len(cfg["layers"]))
     storage = {"original_routed_bytes": routed_weights * 2}
     if method != "original":
-        counts = [r for r in read_csv(a.output_dir / "storage_summary.csv")
+        storage_summary = (_rank_extension_root(a) / "storage_summary.csv"
+                           if a.eval_tag == "rank_extensions" else
+                           a.output_dir / "storage_summary.csv")
+        counts = [r for r in read_csv(storage_summary)
                   if r["method"] == method and int(r["rank"]) == rank and
                   int(r["layer"]) in cfg["layers"]]
         if len(counts) != len(cfg["layers"]):
@@ -1168,19 +1368,37 @@ def report(a, cfg):
     valid_compression = {(method, layer) for method in a.methods for layer in cfg["layers"]
         if is_complete(a.output_dir / "checkpoints" / method /
                        f"layer_{layer}.complete.json", method_config(cfg, a, method))}
+    extension_path = _rank_extension_root(a) / "manifest.json"
+    extension = json.loads(extension_path.read_text()) if extension_path.is_file() else None
+    if extension is not None and extension.get("base_config_digest") != digest(cfg):
+        raise ValueError("rank extension fingerprint differs from the base experiment")
+    extension_ranks = extension["additional_ranks"] if extension else []
+    valid_extension = {(method, layer) for method in a.methods for layer in cfg["layers"]
+        if extension and is_complete(_rank_extension_root(a) / "metrics" / method /
+            f"layer_{layer}.complete.json", extension)}
     def current(records, completed):
         return [r for r in records if (r["method"], int(r["layer"])) in completed]
     evaluations = {}
-    for row in read_csv(a.output_dir / "eval_summary.csv"):
-        method, rank = row["method"], int(row["rank"])
-        metrics_path = a.output_dir / "evaluation" / method / f"rank_{rank}" / "eval_metrics.json"
-        if metrics_path.is_file() and json.loads(metrics_path.read_text()).get(
-                "request_signature") == _eval_signature(a, cfg, method, rank):
-            evaluations[(method, rank)] = row
+    evaluation_sources = [(a.output_dir / "eval_summary.csv", a.output_dir / "evaluation")]
+    if extension:
+        evaluation_sources.append((_rank_extension_root(a) / "eval_summary.csv",
+                                   a.output_dir / "evaluation" / "rank_extensions"))
+    for summary_path, eval_root in evaluation_sources:
+        for row in read_csv(summary_path):
+            method, rank = row["method"], int(row["rank"])
+            metrics_path = eval_root / method / f"rank_{rank}" / "eval_metrics.json"
+            if metrics_path.is_file() and json.loads(metrics_path.read_text()).get(
+                    "request_signature") == _eval_signature(a, cfg, method, rank):
+                evaluations[(method, rank)] = row
     storage = current(read_csv(a.output_dir / "storage_summary.csv"), valid_compression)
     compression = current(read_csv(a.output_dir / "compression_summary.csv"), valid_compression)
     bases = current(read_csv(a.output_dir / "base_summary.csv"), valid_compression)
     ffn = current(read_csv(a.output_dir / "expert_ffn_summary.csv"), valid_compression)
+    if extension:
+        root = _rank_extension_root(a)
+        storage += current(read_csv(root / "storage_summary.csv"), valid_extension)
+        compression += current(read_csv(root / "compression_summary.csv"), valid_extension)
+        ffn += current(read_csv(root / "expert_ffn_summary.csv"), valid_extension)
     alignment = [r for r in read_csv(a.output_dir / "alignment_summary.csv")
                  if r["method"] == "original" or
                  (r["method"], int(r["layer"])) in valid_alignment]
@@ -1211,12 +1429,16 @@ def report(a, cfg):
     save_csv(a.output_dir / "compression_aggregate.csv", aggregated)
     rows = []
     by_group = []
-    for method, rank in [("original", 0)] + [(m, r) for m in a.methods for r in a.ranks]:
+    all_ranks = sorted(set(cfg["ranks"]) | set(extension_ranks))
+    for method, rank in [("original", 0)] + [(m, r) for m in a.methods for r in all_ranks]:
         part = [r for r in storage if r["method"] == method and int(r["rank"]) == rank]
         metrics = [r for r in compression if r["method"] == method and int(r["rank"]) == rank]
         base_part = [r for r in bases if r["method"] == method]
         ffn_part = [r for r in ffn if r["method"] == method and int(r["rank"]) == rank]
         row = {"method": method, "rank": rank}
+        if rank in extension_ranks and method != "original":
+            row["rank_source"] = f"BF16 checkpoint slice from rank {extension['source_max_rank']}"
+            row["fp32_theoretical_status"] = "N/A: FP32 base and factors not stored"
         if part:
             for field in ("base_bytes", "residual_bytes", "rotation_bytes", "total_bytes",
                           "original_routed_bytes"):
@@ -1302,8 +1524,11 @@ def report(a, cfg):
             values = []
             for field in fields:
                 value = item.get(field)
-                values.append(f"{value:.5g}" if isinstance(value, float) else
-                              str(value) if value is not None else "pending")
+                if value is None and item.get("rank_source") and "theoretical" in field:
+                    values.append("N/A")
+                else:
+                    values.append(f"{value:.5g}" if isinstance(value, float) else
+                                  str(value) if value is not None else "pending")
             result.append("| " + " | ".join(values) + " |")
         return result + [""]
     lines = ["# Global expert alignment and decomposition", "",
@@ -1345,6 +1570,49 @@ def report(a, cfg):
 def main(argv=None):
     a = args_parse(argv)
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    if a.mode == "extend-ranks":
+        cfg_path = a.output_dir / "config.json"
+        manifest_path = a.output_dir / "manifest.json"
+        if not cfg_path.is_file() or not manifest_path.is_file():
+            raise FileNotFoundError("existing experiment config and manifest are required")
+        cfg = json.loads(cfg_path.read_text())
+        if json.loads(manifest_path.read_text()) != cfg:
+            raise ValueError("base experiment config and manifest differ")
+        a.model_path = Path(cfg["model_path"])
+        ensure_model_snapshot(a.model_path)
+        spec = model_spec_from_path(a.model_path)
+        if json.loads(json.dumps(spec)) != cfg["architecture"]:
+            raise ValueError("model architecture differs from the base experiment")
+        selected_methods = a.methods
+        selected_layers = select(a.layers, spec["num_layers"])
+        if (not set(selected_methods).issubset(cfg["methods"]) or
+                not set(selected_layers).issubset(cfg["layers"])):
+            raise ValueError("selected methods/layers are outside the base experiment")
+        ranks = sorted(set(a.additional_ranks) - set(cfg["ranks"]))
+        if not ranks or max(ranks) > max(cfg["ranks"]):
+            raise ValueError("additional ranks must include values below the stored maximum")
+        if a.task != "arc_easy,arc_challenge" or a.eval_tag:
+            raise ValueError("rank extension uses the original ARC evaluation tasks")
+        a.methods, a.ranks = cfg["methods"], cfg["ranks"]
+        a.gpa_solver = cfg["gpa_solver"]
+        a.gpa_polar_backend = cfg["gpa_polar_backend"]
+        a.singular_top_k = cfg["singular_top_k"]
+        extension = _rank_extension_config(cfg, ranks)
+        root = _rank_extension_root(a)
+        pending = any(not is_complete(root / "metrics" / method /
+            f"layer_{layer}.complete.json", extension)
+            for method in selected_methods for layer in selected_layers)
+        model = load_staging_model(a.model_path) if pending else None
+        try:
+            complete = extend_ranks(a, model, cfg, selected_methods, selected_layers, ranks)
+        finally:
+            del model
+            gc.collect()
+        if complete:
+            if not a.skip_eval:
+                _evaluate_rank_extensions(a, cfg, ranks)
+            report(a, cfg)
+        return
     ensure_model_snapshot(a.model_path)
     spec = model_spec_from_path(a.model_path)
     layers = select(a.layers, spec["num_layers"])
