@@ -40,10 +40,17 @@ FORMAT = "global-expert-alignment-v1"
 METHODS = ("none", "permutation", "gpa256", "gpafull")
 
 
+def _json_default(item):
+    if isinstance(item, np.generic):
+        return item.item()
+    raise TypeError(f"Object of type {type(item).__name__} is not JSON serializable")
+
+
 def atomic_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    tmp.write_text(json.dumps(value, indent=2, sort_keys=True,
+                              default=_json_default) + "\n")
     os.replace(tmp, path)
 
 
@@ -99,6 +106,8 @@ def args_parse(argv=None):
     p.add_argument("--full-gpa-device", choices=("auto", "cuda", "cpu"), default="auto")
     p.add_argument("--singular-top-k", type=int, default=16)
     p.add_argument("--task", default="arc_easy,arc_challenge")
+    p.add_argument("--eval-tag", default="",
+                   help="Save additional eval results separately under evaluation/<tag>")
     p.add_argument("--eval-batch-size", type=int, default=16)
     p.add_argument("--eval-limit", type=int, default=0)
     p.add_argument("--gpu-memory-fraction", type=float, default=.94)
@@ -121,6 +130,10 @@ def args_parse(argv=None):
             a.eval_limit < 0 or a.workspace_gpu_gib < 0 or
             not 0 < a.gpu_memory_fraction <= 1):
         p.error("invalid experiment settings")
+    if a.eval_tag and not a.eval_tag.replace("_", "").replace("-", "").isalnum():
+        p.error("eval tag must contain only letters, digits, hyphens, or underscores")
+    if a.eval_tag and a.mode != "eval":
+        p.error("eval tag is supported only in eval mode")
     return a
 
 
@@ -1070,8 +1083,13 @@ def _eval_signature(a, cfg, method, rank):
             "eval_batch_size": a.eval_batch_size, "evaluation": "dense-bf16-v1"}
 
 
+def _evaluation_root(a):
+    root = a.output_dir / "evaluation"
+    return root / a.eval_tag if a.eval_tag else root
+
+
 def _eval_one(a, cfg, method, rank):
-    out = a.output_dir / "evaluation" / method / f"rank_{rank}"
+    out = _evaluation_root(a) / method / f"rank_{rank}"
     metrics_path = out / "eval_metrics.json"
     if a.resume and metrics_path.exists():
         payload = json.loads(metrics_path.read_text())
@@ -1132,8 +1150,11 @@ def evaluate(a, cfg):
         for task, acc, norm in s["tasks"]:
             row[f"{task}_acc"] = acc; row[f"{task}_acc_norm"] = norm
         rows.append(row)
-        save_csv(a.output_dir / "eval_summary.csv", rows)
-    report(a, cfg)
+        summary_path = (_evaluation_root(a) / "eval_summary.csv" if a.eval_tag else
+                        a.output_dir / "eval_summary.csv")
+        save_csv(summary_path, rows)
+    if not a.eval_tag:
+        report(a, cfg)
 
 
 def report(a, cfg):
