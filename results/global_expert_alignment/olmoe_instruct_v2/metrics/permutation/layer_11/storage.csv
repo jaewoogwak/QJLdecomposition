@@ -1,0 +1,2 @@
+method,layer,rank,base_bytes,residual_bytes,rotation_bytes,total_bytes,original_routed_bytes,checkpoint_file_bytes,effective_bpw,compression_ratio,compression_seconds,peak_gpu_allocated_bytes,execution_device
+permutation,11,256,402653184,155713536,0,558366720,805306368,558458083,11.09375,1.4422535211267606,7.852321526996093,386291712,cuda

@@ -1090,7 +1090,9 @@ def _eval_one(a, cfg, method, rank):
     seconds = time.perf_counter() - started
     summary = report_eval_summary(result, a.task, str(out / "lm_eval.txt"),
                                   header=f"Global expert alignment {method} r{rank}")
-    routed_weights = sum(np.prod(shape) for shape in cfg["architecture"]["projection_shapes"].values()) * cfg["architecture"]["num_experts"] * len(cfg["layers"])
+    routed_weights = int(sum(np.prod(shape) for shape in
+        cfg["architecture"]["projection_shapes"].values()) *
+        cfg["architecture"]["num_experts"] * len(cfg["layers"]))
     storage = {"original_routed_bytes": routed_weights * 2}
     if method != "original":
         counts = [r for r in read_csv(a.output_dir / "storage_summary.csv")

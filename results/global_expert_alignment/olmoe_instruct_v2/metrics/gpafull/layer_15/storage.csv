@@ -1,0 +1,2 @@
+method,layer,rank,base_bytes,residual_bytes,rotation_bytes,total_bytes,original_routed_bytes,checkpoint_file_bytes,effective_bpw,compression_ratio,compression_seconds,peak_gpu_allocated_bytes,execution_device
+gpafull,15,256,402653184,169869312,1358954496,1931476992,805306368,1931604127,38.375,0.4169381107491857,9.024514025004464,352737280,cuda
