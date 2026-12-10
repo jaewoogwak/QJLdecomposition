@@ -1,0 +1,4 @@
+method,layer,rank,base_bytes,residual_bytes,rotation_bytes,total_bytes,original_routed_bytes,checkpoint_file_bytes,source_checkpoint_file_bytes,effective_bpw,compression_ratio,compression_seconds,extension_metrics_seconds,peak_gpu_allocated_bytes,execution_device
+permutation,15,0,402653184,0,0,402653184,805306368,0,572618823,8.0,2.0,0.0,48.72206238399667,0,cpu
+permutation,15,64,402653184,42467328,0,445120512,805306368,0,572618823,8.84375,1.8091872791519434,0.0,48.72206238399667,0,cpu
+permutation,15,128,402653184,84934656,0,487587840,805306368,0,572618823,9.6875,1.6516129032258065,0.0,48.72206238399667,0,cpu

@@ -1,0 +1,62 @@
+{
+  "config_digest": "835cf019c116251f514ded70566e4bc829c3cd526ca414f31dd2089a1e800e1f",
+  "dense_evaluation": true,
+  "evaluation_seconds": 123.44541207200382,
+  "method": "none",
+  "peak_gpu_allocated_bytes": [
+    14555959808
+  ],
+  "rank": 0,
+  "request_signature": {
+    "config_digest": "835cf019c116251f514ded70566e4bc829c3cd526ca414f31dd2089a1e800e1f",
+    "eval_batch_size": 16,
+    "eval_limit": 0,
+    "evaluation": "dense-bf16-v1",
+    "method": "none",
+    "method_digest": "835cf019c116251f514ded70566e4bc829c3cd526ca414f31dd2089a1e800e1f",
+    "rank": 0,
+    "tasks": "arc_easy,arc_challenge"
+  },
+  "storage": {
+    "base_bytes": 6442450944,
+    "compression_ratio": 2.0,
+    "effective_bpw": 8.0,
+    "original_routed_bytes": 12884901888,
+    "residual_bytes": 0,
+    "rotation_bytes": 0,
+    "total_bytes": 6442450944
+  },
+  "task_results": {
+    "arc_challenge": {
+      "acc,none": 0.2986348122866894,
+      "acc_norm,none": 0.32337883959044367,
+      "acc_norm_stderr,none": 0.01366942163001212,
+      "acc_stderr,none": 0.013374078615068756
+    },
+    "arc_easy": {
+      "acc,none": 0.5269360269360269,
+      "acc_norm,none": 0.5092592592592593,
+      "acc_norm_stderr,none": 0.010258024147860673,
+      "acc_stderr,none": 0.010244884740620084
+    }
+  },
+  "task_summary": {
+    "avg": 0.4127854196113582,
+    "avg_norm": 0.4163190494248515,
+    "avg_norm_strict": 0.4163190494248515,
+    "avg_norm_uses_fallback": [],
+    "tasks": [
+      [
+        "arc_easy",
+        0.5269360269360269,
+        0.5092592592592593
+      ],
+      [
+        "arc_challenge",
+        0.2986348122866894,
+        0.32337883959044367
+      ]
+    ]
+  },
+  "tasks": "arc_easy,arc_challenge"
+}
