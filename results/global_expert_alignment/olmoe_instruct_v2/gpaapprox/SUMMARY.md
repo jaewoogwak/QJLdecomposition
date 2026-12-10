@@ -6,13 +6,13 @@ Dense BF16 reconstruction is used for downstream evaluation. Rotation storage an
 
 | Method | Rotation rank | Residual rank | Layers | BPW | Held-out L2 | ARC-E | ARC-C |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpaapprox_r0 | 0 | 128 | 16 | pending | pending | pending | pending |
-| gpaapprox_r16 | 16 | 128 | 16 | pending | pending | pending | pending |
-| gpaapprox_r32 | 32 | 128 | 16 | pending | pending | pending | pending |
-| gpaapprox_r64 | 64 | 128 | 16 | 10.4385 | 0.3330 | pending | pending |
-| gpaapprox_r128 | 128 | 128 | 16 | pending | pending | pending | pending |
-| gpaapprox_r256 | 256 | 128 | 16 | pending | pending | pending | pending |
-| gpaapprox_r512 | 512 | 128 | 16 | pending | pending | pending | pending |
+| gpaapprox_r0 | 0 | 128 | 16 | 9.5674 | 0.3533 | 0.5981 | 0.3439 |
+| gpaapprox_r16 | 16 | 128 | 16 | 9.7859 | 0.3533 | 0.5896 | 0.3345 |
+| gpaapprox_r32 | 32 | 128 | 16 | 10.0084 | 0.3531 | 0.5951 | 0.3439 |
+| gpaapprox_r64 | 64 | 128 | 16 | 10.4657 | 0.3523 | 0.5981 | 0.3319 |
+| gpaapprox_r128 | 128 | 128 | 16 | 11.4290 | 0.3494 | 0.5960 | 0.3319 |
+| gpaapprox_r256 | 256 | 128 | 16 | 13.5505 | 0.3389 | 0.6010 | 0.3422 |
+| gpaapprox_r512 | 512 | 128 | 16 | 18.5726 | 0.3059 | 0.6330 | 0.3532 |
 | original |  | 0 | 16 | pending | pending | 0.7630 | 0.4744 |
 | none |  | 0 | 16 | 8.0000 | pending | 0.5269 | 0.2986 |
 | none |  | 64 | 16 | 8.7837 | pending | 0.5408 | 0.3089 |
