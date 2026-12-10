@@ -1,0 +1,2 @@
+method,rotation_rank,rank,average_accuracy,average_acc_norm,evaluation_seconds,base_bytes,residual_bytes,rotation_bytes,total_bytes,original_routed_bytes,rotation_macs_all_expert_projections,effective_bpw,compression_ratio,arc_easy_acc,arc_easy_acc_norm,arc_challenge_acc,arc_challenge_acc_norm
+gpaapprox_r64,64,256,0.625,0.625,11.212339703983162,402653184,155713536,44875776,603242496,805306368,22032384,11.9853515625,1.334962926749776,1.0,1.0,0.25,0.25

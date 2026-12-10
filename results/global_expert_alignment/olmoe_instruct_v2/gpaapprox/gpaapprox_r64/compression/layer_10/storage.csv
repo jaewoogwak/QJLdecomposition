@@ -1,0 +1,2 @@
+method,rotation_rank,layer,rank,base_bytes,residual_bytes,rotation_bytes,total_bytes,original_routed_bytes,effective_bpw,compression_ratio,rotation_macs_all_expert_projections,checkpoint_file_bytes,compression_seconds,peak_gpu_allocated_bytes,execution_device
+gpaapprox_r64,64,10,128,402653184,77856768,43515904,524025856,805306368,10.411458333333334,1.536768384192096,21364736,524171811,7.4351871219987515,386291712,cuda

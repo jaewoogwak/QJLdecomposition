@@ -1,0 +1,16 @@
+{
+  "compressed_representation_bytes": 18661376,
+  "dense_expert_bytes": 12582912,
+  "dense_seconds": 5.194479987646143e-05,
+  "device": "cuda",
+  "expert": 1,
+  "factorized_seconds": 0.00025301969920595485,
+  "format": "global-gpaapprox-v1",
+  "layer": 0,
+  "method": "gpaapprox_r64",
+  "relative_output_error": 0.0069152964279055595,
+  "repeats": 30,
+  "residual_rank": 256,
+  "rotation_macs_per_token": 667648,
+  "tokens": 128
+}
