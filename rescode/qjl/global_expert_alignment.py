@@ -108,6 +108,41 @@ def weighted_base(weights, frequencies):
     return sum(w.float() * f for w, f in zip(weights, frequency)) / frequency.sum()
 
 
+def apply_rotation(x, rotation, *, transpose=False):
+    """Apply dense block GPA or an FP32 (P, R) subspace rotation on the right."""
+    if rotation is None:
+        return x
+    if isinstance(rotation, torch.Tensor):
+        q = rotation.transpose(-1, -2) if transpose else rotation
+        return right_rotate(x, q.to(x.device)).to(x.dtype)
+    working = x.float() if x.dtype in (torch.bfloat16, torch.float16) else x
+    p = rotation["p"].to(device=x.device, dtype=working.dtype)
+    r = rotation["r"].to(device=x.device, dtype=working.dtype)
+    if p.numel() == 0:
+        return x
+    r = r.T if transpose else r
+    projected = working @ p
+    return (working + ((projected @ r) - projected) @ p.T).to(x.dtype)
+
+
+def rotation_storage_bytes(rotation):
+    if rotation is None:
+        return 0
+    if isinstance(rotation, torch.Tensor):
+        return rotation.numel() * rotation.element_size()
+    return sum(rotation[name].numel() * rotation[name].element_size()
+               for name in ("p", "r"))
+
+
+def rotation_macs(rotation):
+    if rotation is None:
+        return 0
+    if isinstance(rotation, torch.Tensor):
+        return rotation.numel()
+    n, rank = rotation["p"].shape
+    return 2 * n * rank + rank * rank
+
+
 def decompose_group(weights, rotations, groups, frequencies, max_rank,
                     original_weights=None):
     """One exact SVD per nonsingleton residual, reused by every requested rank."""
@@ -138,7 +173,10 @@ def decompose_group(weights, rotations, groups, frequencies, max_rank,
                 r = min(max_rank, s.numel())
                 result["experts"].setdefault(i, {})[key] = {
                     "group": gid, "singleton": False,
-                    "rotation": None if rotations[key][i] is None else rotations[key][i].cpu(),
+                    "rotation": (None if rotations[key][i] is None else
+                                 {name: value.cpu() for name, value in rotations[key][i].items()}
+                                 if isinstance(rotations[key][i], dict) else
+                                 rotations[key][i].cpu()),
                     "u": (u[:, :r] * s[:r]).to(torch.bfloat16).cpu(),
                     "v": vh[:r].to(torch.bfloat16).cpu()}
                 result["spectra"][key][i] = s.cpu().numpy()
@@ -151,17 +189,13 @@ def reconstruct_projection(state, key, expert, rank, *, dtype=torch.float32, dev
     if not part["singleton"] and rank:
         u, v = part["u"][:, :rank].to(device=device, dtype=torch.float32), part["v"][:rank].to(device=device, dtype=torch.float32)
         w.addmm_(u, v)
-    q = part["rotation"]
-    if q is not None:
-        w = right_rotate(w, q.to(device).transpose(-1, -2))
+    w = apply_rotation(w, part["rotation"], transpose=True)
     return w.to(dtype)
 
 
 def compressed_projection(state, key, expert, rank, x):
     part = state["experts"][expert][key]
-    q = part["rotation"]
-    if q is not None:
-        x = right_rotate(x, q.to(x.device)).to(x.dtype)
+    x = apply_rotation(x, part["rotation"]).to(x.dtype)
     base = state["bases"][key][part["group"]].to(x.device, x.dtype)
     y = F.linear(x, base)
     if rank and not part["singleton"]:
@@ -183,9 +217,8 @@ def storage_bytes(state, rank, dtype_bytes=2):
     residual = sum((part["u"][:, :rank].numel() + part["v"][:rank].numel()) * dtype_bytes
                    for parts in state["experts"].values() for part in parts.values()
                    if not part["singleton"])
-    rotation = sum(part["rotation"].numel() * 4
-                   for parts in state["experts"].values() for part in parts.values()
-                   if part["rotation"] is not None)
+    rotation = sum(rotation_storage_bytes(part["rotation"])
+                   for parts in state["experts"].values() for part in parts.values())
     return {"base_bytes": base, "residual_bytes": residual,
             "rotation_bytes": rotation, "total_bytes": base + residual + rotation}
 

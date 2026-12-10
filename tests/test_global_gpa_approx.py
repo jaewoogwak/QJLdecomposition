@@ -1,0 +1,256 @@
+"""Subspace GPA rotation and independent method-extension tests."""
+import json
+import os
+import sys
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from transformers.models.olmoe import OlmoeConfig, OlmoeForCausalLM
+from transformers.models.qwen2_moe import Qwen2MoeConfig, Qwen2MoeForCausalLM
+
+from rescode.qjl.gpa_approx import (approximate_rotation, deviation_basis,
+                                     rotation_diagnostics)
+from rescode.qjl.global_expert_alignment import (PROJECTIONS, apply_rotation,
+    compressed_expert_output, expert_output, reconstruct_projection,
+    rotation_macs, rotation_storage_bytes, similarity_metrics, storage_bytes)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/QJL"))
+import run_global_expert_alignment as original_run
+import run_global_gpa_approx as approx_run
+from rescode.qjl.model_adapter import model_spec_from_path
+
+
+def orthogonal(dim):
+    torch.manual_seed(118)
+    skew = torch.randn(dim, dim)
+    return torch.matrix_exp(.09 * (skew - skew.T))
+
+
+@pytest.mark.parametrize("rank", [0, 2, 4, 8])
+def test_subspace_rotation_orthogonality_and_factorized_action(rank):
+    q = orthogonal(8)
+    w = torch.randn(11, 8)
+    x = torch.randn(5, 8)
+    basis, singular = deviation_basis(q, 8)
+    factors = approximate_rotation(q, basis, rank)
+    explicit = apply_rotation(torch.eye(8), factors)
+    torch.testing.assert_close(apply_rotation(w, factors), w @ explicit,
+                               atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(apply_rotation(x, factors), x @ explicit,
+                               atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(apply_rotation(w, factors, transpose=True),
+                               w @ explicit.T, atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(explicit.T @ explicit, torch.eye(8),
+                               atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close((w @ explicit) @ explicit.T, w,
+                               atol=2e-5, rtol=2e-5)
+    metrics = rotation_diagnostics(q, w, factors, singular)
+    assert metrics["qhat_orthogonality_error"] < 1e-5
+    assert metrics["gram_preservation_relative_error"] < 1e-5
+    if rank == 0:
+        torch.testing.assert_close(explicit, torch.eye(8))
+        assert metrics["rotation_storage_bytes"] == 0
+        assert metrics["rotation_macs_per_token"] == 0
+    else:
+        p, r = factors["p"], factors["r"]
+        torch.testing.assert_close(p.T @ p, torch.eye(rank), atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(r.T @ r, torch.eye(rank), atol=2e-5, rtol=2e-5)
+        assert metrics["rotation_storage_bytes"] == (8 * rank + rank * rank) * 4
+        assert metrics["rotation_macs_per_token"] == 16 * rank + rank * rank
+    if rank == 8:
+        torch.testing.assert_close(explicit, q, atol=2e-5, rtol=2e-5)
+        assert metrics["relative_rotation_error"] < 1e-5
+
+
+def test_factorized_reconstruction_ffn_and_storage():
+    torch.manual_seed(26)
+    shape = {"gate": (6, 8), "up": (6, 8), "down": (8, 6)}
+    state = {"bases": {}, "experts": {0: {}}}
+    original = {}
+    for key, (rows, cols) in shape.items():
+        q = orthogonal(cols)
+        basis, _ = deviation_basis(q, cols)
+        factors = approximate_rotation(q, basis, min(3, cols))
+        base = torch.randn(rows, cols)
+        u = torch.randn(rows, 2).to(torch.bfloat16)
+        v = torch.randn(2, cols).to(torch.bfloat16)
+        state["bases"][key] = {0: base.to(torch.bfloat16)}
+        state["experts"][0][key] = {"group": 0, "singleton": False,
+            "rotation": factors, "u": u, "v": v}
+        effective = (base.to(torch.bfloat16).float() + u.float() @ v.float())
+        original[key] = apply_rotation(effective, factors, transpose=True)
+        torch.testing.assert_close(reconstruct_projection(state, key, 0, 2),
+                                   original[key], atol=2e-5, rtol=2e-5)
+    x = torch.randn(4, 8)
+    torch.testing.assert_close(compressed_expert_output(state, 0, 2, x),
+                               expert_output(original, x), atol=2e-4, rtol=2e-4)
+    sizes = storage_bytes(state, 2)
+    actual_rotation = sum(rotation_storage_bytes(
+        state["experts"][0][key]["rotation"]) for key in PROJECTIONS)
+    assert sizes["rotation_bytes"] == actual_rotation
+    assert sizes["total_bytes"] == sum(sizes[key] for key in
+                                      ("base_bytes", "residual_bytes", "rotation_bytes"))
+    assert all(rotation_macs(state["experts"][0][key]["rotation"]) > 0
+               for key in PROJECTIONS)
+    before = [torch.randn(9, 8), torch.randn(9, 8)]
+    factor = approximate_rotation(orthogonal(8), deviation_basis(orthogonal(8), 4)[0], 4)
+    after = [apply_rotation(w, factor) for w in before]
+    a = similarity_metrics(before, top_k=4)
+    b = similarity_metrics(after, top_k=4)
+    assert np.allclose(a["cka"], b["cka"], atol=1e-5)
+    for w, aligned in zip(before, after):
+        torch.testing.assert_close(torch.linalg.svdvals(w), torch.linalg.svdvals(aligned),
+                                   atol=2e-5, rtol=2e-5)
+
+
+def test_identity_and_invalid_shapes():
+    q = torch.eye(7)
+    basis, singular = deviation_basis(q, 7)
+    assert basis.shape == (7, 0)
+    assert not torch.count_nonzero(singular)
+    assert approximate_rotation(q, basis, 0) is None
+    with pytest.raises(ValueError):
+        deviation_basis(torch.randn(4, 5), 2)
+
+
+def test_qwen_projection_dimensions_come_from_source_architecture(tmp_path):
+    snapshot = tmp_path / "qwen"
+    config = Qwen2MoeConfig(vocab_size=64, hidden_size=16, intermediate_size=24,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4,
+        num_experts=4, num_experts_per_tok=2, moe_intermediate_size=12,
+        shared_expert_intermediate_size=20, max_position_embeddings=64,
+        use_cache=False)
+    Qwen2MoeForCausalLM(config).eval().save_pretrained(snapshot, safe_serialization=True)
+    spec = model_spec_from_path(snapshot)
+    source = tmp_path / "source"
+    source.mkdir()
+    cfg = {"format": original_run.FORMAT, "model_path": str(snapshot),
+        "model_identity": original_run._model_identity(snapshot),
+        "architecture": spec, "layers": [0], "methods": ["gpafull"],
+        "ranks": [2], "singular_top_k": 2}
+    original_run.atomic_json(source / "manifest.json", cfg)
+    a = approx_run.arguments(["--mode", "report", "--source-dir", str(source),
+        "--layers", "0", "--rotation-ranks", "0,4,12,16", "--ranks", "0,2"])
+    assert approx_run._source(a) == cfg
+    assert spec["projection_shapes"]["gate"][1] == 16
+    assert spec["projection_shapes"]["down"][1] == 12
+
+
+def test_extension_reuses_source_and_resumes_each_rotation_rank(tmp_path, monkeypatch):
+    snapshot = tmp_path / "model"
+    cfg_model = OlmoeConfig(vocab_size=64, hidden_size=16, intermediate_size=24,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4,
+        num_experts=4, num_experts_per_tok=2, max_position_embeddings=64,
+        use_cache=False)
+    model = OlmoeForCausalLM(cfg_model).eval().to(torch.bfloat16)
+    model.save_pretrained(snapshot, safe_serialization=True)
+    spec = model_spec_from_path(snapshot)
+    source = tmp_path / "source"
+    source.mkdir()
+    cfg = {"format": original_run.FORMAT, "model_path": str(snapshot),
+           "model_identity": original_run._model_identity(snapshot),
+           "architecture": spec, "layers": [0], "methods": ["gpafull"],
+           "ranks": [2], "singular_top_k": 2}
+    original_run.atomic_json(source / "manifest.json", cfg)
+    groups = [[0, 1], [2, 3]]
+    group_path = source / "groups.json"
+    original_run.atomic_json(group_path, {"calibration_digest": original_run.digest(cfg),
+                                          "layers": {"0": groups}})
+    original_run.mark_complete(source / "groups.complete.json", cfg, [group_path])
+    transform = {"format": original_run.FORMAT, "method": "gpafull", "layer": 0,
+                 "calibration_digest": original_run.digest(cfg),
+                 "method_digest": original_run.digest({"source": "synthetic"})}
+    for key, (_, dim) in spec["projection_shapes"].items():
+        q = orthogonal(dim)[None]
+        transform[key] = [None, q, q, q]
+    path = source / "alignment/gpafull/layer_0.pt"
+    original_run.atomic_torch(path, transform)
+    original_run.mark_complete(path.with_suffix(".complete.json"),
+                               {"source": "synthetic"}, [path])
+    cache = source / "cache/global_calibration"
+    info = {"frequency": torch.tensor([1, 2, 3, 4]),
+            "samples": {"calibration": torch.randn(3, 16),
+                        "heldout": torch.randn(2, 16)}}
+    info_path = cache / "layer_0.pt"
+    original_run.atomic_torch(info_path, info)
+    cov = {"experts": {i: {key: {"covariance": torch.eye(shape[1])}
+        for key, shape in spec["projection_shapes"].items()} for i in range(4)}}
+    cal_path = cache / "covariance/calibration_layer_0.pt"
+    held_path = cache / "covariance/heldout_layer_0.pt"
+    original_run.atomic_torch(cal_path, cov)
+    original_run.atomic_torch(held_path, cov)
+    original_run.mark_complete(cache / "layer_0.complete.json", cfg,
+                               [info_path, cal_path, held_path])
+    out = tmp_path / "approx"
+    common = ["--source-dir", str(source), "--output-dir", str(out),
+              "--layers", "0", "--rotation-ranks", "0,4,16,24",
+              "--ranks", "0,2", "--device", "cpu",
+              "--heatmap-layers", "none", "--resume"]
+    approx_run.main(["--mode", "align", *common])
+    assert (out / "q_minus_i_spectrum/layer_0.npz").is_file()
+    full = torch.load(out / "gpaapprox_r24/alignment/layer_0.pt",
+                      map_location="cpu", weights_only=False)
+    for key in PROJECTIONS:
+        torch.testing.assert_close(apply_rotation(torch.eye(
+            spec["projection_shapes"][key][1]), full["rotations"][key][1]),
+            transform[key][1][0], atol=3e-5, rtol=3e-5)
+    zero = torch.load(out / "gpaapprox_r0/alignment/layer_0.pt",
+                      map_location="cpu", weights_only=False)
+    assert all(q is None for key in PROJECTIONS for q in zero["rotations"][key])
+    marker = out / "gpaapprox_r4/alignment/layer_0.complete.json"
+    old_time = marker.stat().st_mtime_ns
+    approx_run.main(["--mode", "align", *common])
+    assert marker.stat().st_mtime_ns == old_time
+    marker.unlink()
+    approx_run.main(["--mode", "align", *common])
+    assert marker.stat().st_mtime_ns != old_time
+    approx_run.main(["--mode", "compress", *common])
+    state = torch.load(out / "gpaapprox_r4/compression/layer_0.pt",
+                       map_location="cpu", weights_only=False)
+    assert isinstance(state["experts"][1]["gate"]["rotation"], dict)
+    assert set(state["experts"][1]["gate"]["rotation"]) == {"p", "r"}
+    assert state["experts"][0]["gate"]["rotation"] is None
+    original = model.model.layers[0].mlp.experts
+    gate_mean = (original[0].gate_proj.weight.float() +
+                 original[1].gate_proj.weight.float() * 2) / 3
+    no_alignment = torch.load(out / "gpaapprox_r0/compression/layer_0.pt",
+                              map_location="cpu", weights_only=False)
+    torch.testing.assert_close(no_alignment["bases"]["gate"][0].float(),
+                               gate_mean.to(torch.bfloat16).float())
+    x = torch.randn(2, 16)
+    dense = {key: reconstruct_projection(state, key, 1, 2) for key in PROJECTIONS}
+    torch.testing.assert_close(compressed_expert_output(state, 1, 2, x),
+                               expert_output(dense, x), atol=1e-3, rtol=1e-3)
+    assert (out / "comparison_summary.csv").is_file()
+    assert (out / "plots/q_minus_i_spectrum_down.png").is_file()
+    a = approx_run.arguments(["--mode", "benchmark-forward", *common])
+    approx_run._source(a)
+    a.rotation_ranks = [4]
+    a.benchmark_rotation_rank = 4
+    a.benchmark_residual_rank = 2
+    a.benchmark_expert = 1
+    a.benchmark_repeats = 1
+    benchmark = approx_run.benchmark_forward(a, cfg)
+    assert benchmark["rotation_macs_per_token"] > 0
+    assert benchmark["relative_output_error"] < .1
+    eval_args = approx_run.arguments(["--mode", "eval", *common,
+                                      "--eval-ranks", "2"])
+    approx_run._source(eval_args)
+    eval_args.rotation_ranks = [4]
+    monkeypatch.setattr(approx_run, "load_model", lambda *_: (deepcopy(model), object()))
+    monkeypatch.setattr(approx_run, "evaluate_fewshot", lambda *args, **kwargs: {"ok": True})
+    monkeypatch.setattr(approx_run, "report_eval_summary", lambda *args, **kwargs: {
+        "avg": .5, "avg_norm": .6,
+        "tasks": [["arc_easy", .7, .8], ["arc_challenge", .3, .4]]})
+    approx_run.evaluate(eval_args, cfg)
+    assert (out / "gpaapprox_r4/evaluation/rank_2/eval_metrics.json").is_file()
+    assert not (out / "gpaapprox_r4/evaluation/rank_0/eval_metrics.json").exists()
+    old_stat = path.stat()
+    os.utime(path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000))
+    _, changed_stamp = approx_run._source_rotation(eval_args, cfg, 0, load=False)
+    assert not approx_run._cached_alignment(eval_args, cfg, 0, 4, changed_stamp)
+    assert not approx_run._compression_complete(eval_args, cfg, 0, 4, changed_stamp)

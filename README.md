@@ -1152,3 +1152,55 @@ and completion markers under `checkpoints/`, and `SUMMARY.md`. A checkpoint is
 considered complete only after its metrics and spectrum are saved. Generated
 tensors are under ignored `results/`
 and are not intended for Git.
+
+### Approximate Full GPA (`gpaapprox` extension)
+
+`scripts/QJL/run_global_gpa_approx.py` adds the
+[ReSpinQuant Section 3.3](https://arxiv.org/html/2604.11080v1#S3.SS3)
+subspace rotation to an existing
+Global Full GPA experiment. For each cached FP32 rotation, it computes the SVD
+of `Q-I` once per expert and projection, takes the leading left singular vectors
+`P`, and stores `P` with the polar factor `R` of `P.T @ Q @ P`. The emitted
+rotation is `I + P @ (R-I) @ P.T`. Gate, Up, and Down remain independent.
+Rank zero is identity. The source experiment's manifest, calibration, grouping,
+and Full GPA checkpoint remain unchanged. New outputs live under
+`<source-dir>/gpaapprox/gpaapprox_r<rotation-rank>/`; completion markers and
+source fingerprints are checked independently for each layer and rotation rank.
+
+Each rotation rank recomputes its own frequency-weighted shared bases and exact
+residual SVD. Compressed checkpoints contain FP32 `P`/`R` only for non-singleton
+experts, BF16 bases and residual factors, and no dense Full GPA rotations.
+`rotation-rank` and residual `rank` are separate in every metric and cache path.
+Dense BF16 reconstruction is used for ARC evaluation, while storage and MAC
+figures describe the factorized representation. Actual factorized expert FFN
+latency is measured separately by `benchmark-forward`.
+
+```bash
+COMMON=(
+  --source-dir results/global_expert_alignment/olmoe_instruct_v2
+  --output-dir results/global_expert_alignment/olmoe_instruct_v2/gpaapprox
+  --methods gpaapprox --layers all
+  --rotation-ranks 0,16,32,64,128,256,512
+  --ranks 0,64,128,256
+  --device cuda --resume
+)
+.venv/bin/python scripts/QJL/run_global_gpa_approx.py --mode align "${COMMON[@]}"
+.venv/bin/python scripts/QJL/run_global_gpa_approx.py --mode compress "${COMMON[@]}"
+.venv/bin/python scripts/QJL/run_global_gpa_approx.py --mode eval "${COMMON[@]}" \
+  --task arc_easy,arc_challenge --eval-batch-size 16
+.venv/bin/python scripts/QJL/run_global_gpa_approx.py --mode report "${COMMON[@]}"
+.venv/bin/python scripts/QJL/run_global_gpa_approx.py --mode benchmark-forward \
+  "${COMMON[@]}" --benchmark-rotation-rank 64 --benchmark-residual-rank 256
+```
+
+Use `--mode sweep "${COMMON[@]}"` for the entire sequence, or add `--skip-eval`
+to stop after compression. The alignment stage writes per-expert rotation
+diagnostics, Q-I spectra, pairwise similarity matrices, and PNG/PDF figures.
+`comparison_summary.csv` includes the source methods and all completed
+approximate variants. On OLMoE layer 0 Gate expert 1, the observed Q-I energy
+retention at rank 512 was only about 47.5%; inspect the alignment diagnostics
+before committing to full-model compression or evaluation.
+For a subset evaluation, keep the original `--ranks` list and add, for example,
+`--eval-ranks 256`; the compression cache fingerprint still checks the full list.
+Limited smoke tests (`--eval-limit` greater than zero) are recorded separately
+from full accuracy in `comparison_summary.csv`.
