@@ -269,3 +269,203 @@ def test_extension_reuses_source_and_resumes_each_rotation_rank(tmp_path, monkey
     _, changed_stamp = approx_run._source_rotation(eval_args, cfg, 0, load=False)
     assert not approx_run._cached_alignment(eval_args, cfg, 0, 4, changed_stamp)
     assert not approx_run._compression_complete(eval_args, cfg, 0, 4, changed_stamp)
+
+
+def test_selective_full_gpa_sweep_without_all_expert_cache(tmp_path, monkeypatch):
+    torch.manual_seed(42)
+    snapshot = tmp_path / "model"
+    model = OlmoeForCausalLM(OlmoeConfig(vocab_size=32, hidden_size=128, intermediate_size=128,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4,
+        num_experts=5, num_experts_per_tok=2, max_position_embeddings=32,
+        use_cache=False)).eval().to(torch.bfloat16)
+    model.save_pretrained(snapshot, safe_serialization=True)
+    spec = model_spec_from_path(snapshot)
+    source = tmp_path / "source"
+    cfg = {"format": original_run.FORMAT, "model_path": str(snapshot),
+           "model_identity": original_run._model_identity(snapshot), "architecture": spec,
+           "layers": [0, 1], "methods": ["none"], "ranks": [128], "singular_top_k": 2}
+    original_run.atomic_json(source / "manifest.json", cfg)
+    groups = {"0": [[3, 1], [0], [4, 2]], "1": [[i] for i in range(5)]}
+    active = [1, 2, 3, 4]
+    group_path = source / "groups.json"
+    original_run.atomic_json(group_path, {"calibration_digest": original_run.digest(cfg), "layers": groups})
+    original_run.mark_complete(source / "groups.complete.json", cfg, [group_path])
+    group_artifacts = {path: path.read_bytes() for path in (group_path, source / "groups.complete.json")}
+    cache = source / "cache/global_calibration"
+    cov = {"experts": {i: {key: {"covariance": torch.eye(shape[1])}
+        for key, shape in spec["projection_shapes"].items()} for i in range(5)}}
+    for layer in cfg["layers"]:
+        data = cache / f"layer_{layer}.pt"
+        cal = cache / f"covariance/calibration_layer_{layer}.pt"
+        held = cache / f"covariance/heldout_layer_{layer}.pt"
+        original_run.atomic_torch(data, {"frequency": torch.arange(1, 6),
+            "samples": {"calibration": torch.randn(3, 128), "heldout": torch.randn(2, 128)}})
+        original_run.atomic_torch(cal, cov)
+        original_run.atomic_torch(held, cov)
+        original_run.mark_complete(data.with_suffix(".complete.json"), cfg, [data, cal, held])
+
+    monkeypatch.setattr(original_run, "work_device", lambda *args, **kwargs: torch.device("cpu"))
+    monkeypatch.setattr(approx_run, "_plots", lambda *args: None)
+    monkeypatch.setattr(approx_run, "load_model", lambda *_: (deepcopy(model), object()))
+    full_calls, approx_calls, eval_calls, residual_calls = {}, [], [], []
+    fit_full = original_run._gpa_fit
+    fit_approx = approx_run.prepare_weight_rotation
+    compress = approx_run.compress
+
+    def observed_full(weights, args, method, layer, key):
+        assert layer == 0 and key not in full_calls
+        original = original_run.read_weights(model, layer, key, cfg)
+        assert len(weights) == len(active)
+        for weight, i in zip(weights, active, strict=True):
+            torch.testing.assert_close(weight, original[i], atol=0, rtol=0)
+        result = fit_full(weights, args, method, layer, key)
+        full_calls[key] = dict(zip(active, result[0], strict=True))
+        return result
+
+    def observed_approx(weight, q, rank, **kwargs):
+        key = PROJECTIONS[len(approx_calls) // len(active)]
+        i = active[len(approx_calls) % len(active)]
+        torch.testing.assert_close(weight, original_run.read_weights(model, 0, key, cfg)[i],
+                                   atol=0, rtol=0)
+        expected = full_calls[key][i]
+        if expected is None:
+            assert q is None
+        else:
+            torch.testing.assert_close(q, expected[0], atol=0, rtol=0)
+        approx_calls.append((key, i, rank))
+        return fit_approx(weight, q, rank, **kwargs)
+
+    def observed_compress(*args):
+        svd = torch.linalg.svd
+
+        def observed_svd(residual, **kwargs):
+            residual_calls.append(residual.shape)
+            return svd(residual, **kwargs)
+
+        with monkeypatch.context() as context:
+            context.setattr(torch.linalg, "svd", observed_svd)
+            compress(*args)
+
+    def fake_evaluate(*args, **kwargs):
+        eval_calls.append(kwargs["output_path"])
+        return {"ok": True}
+
+    monkeypatch.setattr(original_run, "_gpa_fit", observed_full)
+    monkeypatch.setattr(approx_run, "prepare_weight_rotation", observed_approx)
+    monkeypatch.setattr(approx_run, "compress", observed_compress)
+    monkeypatch.setattr(approx_run, "evaluate_fewshot", fake_evaluate)
+    monkeypatch.setattr(approx_run, "report_eval_summary", lambda *args, **kwargs: {
+        "avg": .5, "avg_norm": .6, "tasks": [["arc_easy", .7, .8], ["arc_challenge", .3, .4]]})
+    method = approx_run.SELECTIVE
+    out = source / method
+    common = ["--source-dir", str(source), "--methods", method, "--rotation-ranks", "0,16",
+              "--ranks", "128", "--device", "cpu", "--heatmap-layers", "none", "--resume"]
+    approx_run.main(["--mode", "sweep", *common])
+    assert not (source / "alignment/gpafull").exists()
+    assert all(path.read_bytes() == content for path, content in group_artifacts.items())
+    assert len(full_calls) == len(PROJECTIONS)
+    assert approx_calls == [(key, i, 16) for key in PROJECTIONS for i in active]
+    assert len(residual_calls) == 2 * len(active) * len(PROJECTIONS)
+    assert len(eval_calls) == 2
+
+    def load(root, stage, layer):
+        return torch.load(root / stage / f"layer_{layer}.pt", map_location="cpu", weights_only=False)
+
+    zero = out / f"{method}_r0"
+    variant = out / f"{method}_r16"
+    identity = torch.eye(128)
+    for layer in cfg["layers"]:
+        full = load(out, approx_run.SELECTIVE_FULL, layer)
+        factors = load(variant, "alignment", layer)
+        state = load(variant, "compression", layer)
+        assert state["groups"] == groups[str(layer)]
+        assert full["config"]["active_experts"] == (active if layer == 0 else [])
+        for key in PROJECTIONS:
+            originals = original_run.read_weights(model, layer, key, cfg)
+            full_weights = []
+            for i, original in enumerate(originals):
+                q = full["rotations"][key][i]
+                rotation = factors["rotations"][key][i]
+                if layer == 0 and i in active[1:]:
+                    torch.testing.assert_close(q[0], full_calls[key][i][0], atol=0, rtol=0)
+                    torch.testing.assert_close(q[0].T @ q[0], identity, atol=1e-5, rtol=1e-5)
+                    qhat = apply_rotation(identity, rotation)
+                    torch.testing.assert_close(qhat.T @ qhat, identity, atol=1e-5, rtol=1e-5)
+                    direct = fit_approx(original, q[0], 16).factors(16)
+                    torch.testing.assert_close(apply_rotation(original, rotation), apply_rotation(original, direct))
+                    full_weights.append(original @ q[0])
+                else:
+                    assert q is rotation is None
+                    full_weights.append(original)
+                part = state["experts"][i][key]
+                if [i] in groups[str(layer)]:
+                    assert part["singleton"] and part["rotation"] is part["u"] is part["v"] is None
+                    rebuilt = reconstruct_projection(state, key, i, 128, dtype=torch.bfloat16)
+                    assert torch.equal(rebuilt, original.to(torch.bfloat16))
+            full_path = out / approx_run.SELECTIVE_FULL / f"layer_{layer}_{key}_full.npz"
+            with np.load(full_path) as metrics:
+                np.testing.assert_allclose(metrics["cosine"],
+                    similarity_metrics(full_weights, top_k=2)["cosine"], atol=1e-7)
+        with np.load(out / "weight_deviation_spectrum" / f"layer_{layer}.npz") as spectra:
+            seen = {name for name in spectra.files if not name.endswith("_cumulative_energy")}
+            assert seen == ({f"{key}_{i}" for key in PROJECTIONS for i in active} if layer == 0 else set())
+        with np.load(out / "q_minus_i_spectrum" / f"layer_{layer}.npz") as spectra:
+            assert set(spectra.files) == seen
+
+    metrics = original_run.read_csv(out / "comparison_summary.csv")
+    row = next(row for row in metrics if row["method"] == f"{method}_r16")
+    assert [int(row[field]) for field in ("total_expert_count", "singleton_expert_count",
+        "non_singleton_expert_count", "gpa_processed_expert_count", "skipped_expert_count")] == [10, 6, 4, 4, 6]
+    assert float(row["average_accuracy"]) == .5
+    assert int(row["within_group_gate_expert_pairs"]) == 2
+    assert int(row["non_singleton_gate_expert_pairs"]) == 6
+    assert int(row["all_gate_expert_pairs"]) == 20
+    assert float(row["effective_bpw"]) == int(row["total_bytes"]) * 16 / int(row["original_routed_bytes"])
+    stages = [out / approx_run.SELECTIVE_FULL, variant / "alignment", variant / "compression",
+              variant / "evaluation/rank_128"]
+    checkpoints = {path: path.stat().st_mtime_ns for stage in stages
+        for pattern in ("*.complete.json", "eval_metrics.json") for path in stage.glob(pattern)}
+    with monkeypatch.context() as context:
+        context.setattr(original_run, "load_staging_model", lambda *_: pytest.fail("staging model reloaded"))
+        approx_run.main(["--mode", "sweep", *common])
+    assert all(path.stat().st_mtime_ns == mtime for path, mtime in checkpoints.items())
+    assert len(eval_calls) == 2
+
+    # Compare rank zero with the original runner's unaligned residual r128 checkpoint.
+    for layer in cfg["layers"]:
+        original_run.atomic_torch(source / "alignment" / "none" / f"layer_{layer}.pt",
+                                  {"calibration_digest": original_run.digest(cfg)})
+    monkeypatch.setattr(original_run, "report", lambda *args: None)
+    original_run.compress(SimpleNamespace(output_dir=source, methods=["none"], ranks=[128],
+        resume=True), model, cfg)
+    for layer in cfg["layers"]:
+        none = load(source, "checkpoints/none", layer)
+        rank_zero = load(zero, "compression", layer)
+        assert storage_bytes(rank_zero, 128) == storage_bytes(none, 128)
+        for key in PROJECTIONS:
+            for i in range(5):
+                torch.testing.assert_close(reconstruct_projection(rank_zero, key, i, 128),
+                                           reconstruct_projection(none, key, i, 128), atol=0, rtol=0)
+
+    # An interrupted rank is repaired from the same layer's completed Full GPA.
+    rank_marker = variant / "alignment/layer_0.complete.json"
+    rank_marker.unlink()
+    approx_calls.clear()
+    spectrum = out / "weight_deviation_spectrum/layer_0.npz"
+    spectrum_time = spectrum.stat().st_mtime_ns
+    approx_run.main(["--mode", "align", *common])
+    assert rank_marker.is_file()
+    assert len(approx_calls) == len(active) * len(PROJECTIONS)
+    assert spectrum.stat().st_mtime_ns == spectrum_time
+    repaired = original_run.read_csv(variant / "alignment/layer_0_rotation_metrics.csv")
+    assert {row["q_minus_i_spectrum_source"] for row in repaired} == {"selective_cache"}
+    assert all(path.stat().st_mtime_ns == mtime for path, mtime in checkpoints.items()
+               if path.parent == out / approx_run.SELECTIVE_FULL)
+
+    # A later grouping change invalidates only the affected layer's selective cache.
+    a = approx_run.arguments(["--mode", "report", *common])
+    approx_run._source(a)
+    _, other_stamp = approx_run._rotation_source(a, cfg, 1, load=False)
+    a.layer_groups["0"] = [[3, 1, 4, 2], [0]]
+    assert approx_run._rotation_source(a, cfg, 0, load=False)[1] is None
+    assert approx_run._rotation_source(a, cfg, 1, load=False)[1] == other_stamp

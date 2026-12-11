@@ -1,0 +1,4 @@
+method,rotation_rank,layer,projection,gpa_processed_expert_count,non_singleton_expert_count,singleton_expert_count,skipped_expert_count,total_expert_count,full_gpa_seconds,full_gpa_peak_gpu_allocated_bytes,shared_approximation_seconds,rank_approximation_seconds,rotation_approximation_seconds,approximation_peak_gpu_allocated_bytes
+gpaapprox_weight_selective_r256,256,4,gate,33,33,31,31,64,28.71374414701131,2248279040,6.916146340023261,0.29949118781951256,7.215637527842773,132548096
+gpaapprox_weight_selective_r256,256,4,up,33,33,31,31,64,29.174440500006313,2248279040,6.971455874998355,0.3189879930578172,7.2904438680561725,132548096
+gpaapprox_weight_selective_r256,256,4,down,33,33,31,31,64,46.495510061009554,1417806848,3.682484018878313,0.3421034750936087,4.0245874939719215,107382272

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Extend an existing Global Full GPA run with factorized subspace rotations."""
+"""Run factorized subspace rotations from cached or selective Global Full GPA."""
 from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import gc
 import hashlib
 import json
 import os
 import sys
 import time
+from itertools import combinations
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +26,7 @@ from run_base_bundling import load_model
 from rescode.evaluation import evaluate_fewshot
 from rescode.merging.eval_summary import report_eval_summary
 from rescode.qjl.activation_calibration import atomic_torch, get_execution_device
+from rescode.qjl.activation_alignment import ALIGNMENT_MAX_ITERATIONS, ALIGNMENT_TOL
 from rescode.qjl.global_expert_alignment import (PROJECTIONS, apply_rotation,
     compressed_expert_output, expert_output, reconstruct_projection, rotation_macs,
     similarity_metrics, storage_bytes, weighted_base)
@@ -36,6 +39,8 @@ from rescode.qjl.model_adapter import model_spec_from_path, validate_model
 FORMAT = "global-gpaapprox-v1"
 LEGACY = "gpaapprox"
 WEIGHT = "gpaapprox_weight"
+SELECTIVE = "gpaapprox_weight_selective"
+SELECTIVE_FULL = "selective_full_gpa"
 
 
 def arguments(argv=None):
@@ -43,18 +48,22 @@ def arguments(argv=None):
     p.add_argument("--mode", choices=("align", "compress", "eval", "report", "sweep",
                                       "benchmark-forward"), required=True)
     p.add_argument("--source-dir", type=Path, required=True,
-                   help="Existing Global Full GPA experiment directory")
+                   help="Source experiment containing calibration and groups")
     p.add_argument("--output-dir", type=Path,
                    help="Defaults to <source-dir>/<method>")
     p.add_argument("--model-path", type=Path,
                    help="Defaults to the model recorded in the source manifest")
-    p.add_argument("--methods", choices=(LEGACY, WEIGHT), default=LEGACY)
+    p.add_argument("--methods", choices=(LEGACY, WEIGHT, SELECTIVE), default=LEGACY)
     p.add_argument("--layers", default="all")
     p.add_argument("--rotation-ranks", default="0,16,32,64,128,256,512")
     p.add_argument("--ranks", default="0,64,128,256", help="Residual SVD ranks")
     p.add_argument("--eval-ranks", default=None,
                    help="Optional subset of --ranks for evaluation")
     p.add_argument("--svd-driver", choices=("gesvd", "gesvdj"), default="gesvd")
+    p.add_argument("--full-gpa-svd-driver", choices=("gesvd", "gesvdj", "auto"),
+                   default="gesvd", help="Selective Full GPA SVD driver")
+    p.add_argument("--full-gpa-expert-chunk-size", type=int, choices=(1, 4, 8, 16, 64),
+                   default=8, help="Selective Full GPA expert chunk size")
     p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     p.add_argument("--heatmap-layers", default="0")
     p.add_argument("--task", default="arc_easy,arc_challenge")
@@ -78,6 +87,13 @@ def arguments(argv=None):
     legacy_root = a.source_dir / LEGACY
     if a.methods == WEIGHT and (a.output_dir == legacy_root or legacy_root in a.output_dir.parents):
         p.error("weight-aware output must be separate from legacy gpaapprox results")
+    if a.methods == SELECTIVE:
+        a.output_dir = a.output_dir.resolve()
+        allowed_root = a.source_dir / SELECTIVE
+        if a.output_dir == a.source_dir or a.output_dir in a.source_dir.parents or (
+                a.source_dir in a.output_dir.parents and
+                a.output_dir != allowed_root and allowed_root not in a.output_dir.parents):
+            p.error("selective output must use the selective directory or a path outside the source")
     try:
         a.rotation_ranks = sorted({int(x) for x in a.rotation_ranks.split(",")})
         a.ranks = sorted({int(x) for x in a.ranks.split(",")})
@@ -102,7 +118,7 @@ def _source(a):
     if not path.is_file():
         raise FileNotFoundError(f"source manifest missing: {path}")
     cfg = json.loads(path.read_text())
-    if "gpafull" not in cfg["methods"]:
+    if a.methods != SELECTIVE and "gpafull" not in cfg["methods"]:
         raise ValueError("source experiment does not include gpafull")
     model_path = a.model_path.expanduser().resolve() if a.model_path else Path(cfg["model_path"])
     if str(model_path) != cfg["model_path"]:
@@ -124,6 +140,13 @@ def _source(a):
     if max(a.ranks) > min(min(shape) for shape in
                           cfg["architecture"]["projection_shapes"].values()):
         raise ValueError("residual rank exceeds a projection matrix dimension")
+    if a.methods == SELECTIVE:
+        a.layer_groups = _source_grouping(a, cfg)
+        expected = list(range(cfg["architecture"]["num_experts"]))
+        for layer in cfg["layers"]:
+            groups = a.layer_groups[str(layer)]
+            if any(not group for group in groups) or sorted(i for g in groups for i in g) != expected:
+                raise ValueError(f"source grouping must partition the experts in layer {layer}")
     return cfg
 
 
@@ -157,46 +180,111 @@ def _source_grouping(a, cfg):
     return payload["layers"]
 
 
+def _active_experts(groups):
+    return sorted({i for group in groups if len(group) >= 2 for i in group})
+
+
+def _selective_gpa_config(a, cfg, layer):
+    groups = a.layer_groups[str(layer)]
+    return {"format": FORMAT, "method": SELECTIVE, "stage": SELECTIVE_FULL,
+            "source_digest": base_run.digest(cfg), "layer": layer,
+            "grouping_digest": base_run.digest(groups), "active_experts": _active_experts(groups),
+            "gpa": {"solver": cfg.get("gpa_solver", "legacy"),
+                    "polar_backend": cfg.get("gpa_polar_backend", "svd"),
+                    "svd_driver": a.full_gpa_svd_driver,
+                    "expert_chunk_size": a.full_gpa_expert_chunk_size,
+                    "device": a.device, "objective": "weight",
+                    "max_iterations": ALIGNMENT_MAX_ITERATIONS, "tolerance": ALIGNMENT_TOL}}
+
+
+def _artifact_stamp(path):
+    if not path.is_file():
+        return None
+    stat = path.stat()
+    return {"bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _rotation_source(a, cfg, layer, *, load=True):
+    if a.methods != SELECTIVE:
+        return _source_rotation(a, cfg, layer, load=load)
+    path = a.output_dir / SELECTIVE_FULL / f"layer_{layer}.pt"
+    marker = path.with_suffix(".complete.json")
+    config = _selective_gpa_config(a, cfg, layer)
+    if not base_run.is_complete(marker, config):
+        return None, None
+    stamp = {"config_digest": base_run.digest(config), "rotation_file": _artifact_stamp(path)}
+    if not load:
+        return None, stamp
+    payload = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    if payload["config"] != config:
+        raise ValueError(f"Selective Full GPA fingerprint differs: {path}")
+    return payload["rotations"], stamp
+
+
 def _layer_config(a, cfg, layer, rotation_rank, source_stamp):
     result = {"format": FORMAT, "source_digest": base_run.digest(cfg),
             "source_rotation": source_stamp, "layer": layer,
             "rotation_rank": rotation_rank,
             "svd_driver": a.svd_driver, "diagnostics_version": 3}
-    if a.methods == WEIGHT:
-        result.update(method=WEIGHT, algorithm=WEIGHT_ALGORITHM, diagnostics_version=1)
+    if a.methods in (WEIGHT, SELECTIVE):
+        result.update(method=a.methods, algorithm=WEIGHT_ALGORITHM, diagnostics_version=1)
+    if a.methods == SELECTIVE:
+        result["device"] = a.device
     return result
 
 
 def _compression_config(a, cfg, layer, rotation_rank, source_stamp):
-    return {**_layer_config(a, cfg, layer, rotation_rank, source_stamp),
-            "residual_ranks": a.ranks}
+    result = {**_layer_config(a, cfg, layer, rotation_rank, source_stamp),
+              "residual_ranks": a.ranks}
+    if a.methods == SELECTIVE:
+        path = _variant_root(a, rotation_rank) / "alignment" / f"layer_{layer}.pt"
+        cache = a.source_dir / "cache" / "global_calibration"
+        result.update(approximation=_artifact_stamp(path), calibration=[
+            _artifact_stamp(cache / name) for name in (f"layer_{layer}.pt",
+                f"covariance/calibration_layer_{layer}.pt", f"covariance/heldout_layer_{layer}.pt")])
+    return result
 
 
 def _manifest(a, cfg):
-    return {"format": FORMAT, "source_dir": str(a.source_dir),
+    result = {"format": FORMAT, "source_dir": str(a.source_dir),
             "source_digest": base_run.digest(cfg),
             "model_identity": cfg["model_identity"],
             "architecture": cfg["architecture"],
-            "algorithm": (WEIGHT_ALGORITHM if a.methods == WEIGHT else
+            "algorithm": (WEIGHT_ALGORITHM if a.methods in (WEIGHT, SELECTIVE) else
                           "svd(Q-I)-left-subspace-polar-v1")}
+    if a.methods == SELECTIVE:
+        result["method"] = SELECTIVE
+    return result
 
 
 def _variant_root(a, rotation_rank):
     return a.output_dir / method_id(rotation_rank, a.methods)
 
 
-def _summarize_csv(paths, destination):
+def _summarize_csv(paths, destination, *, remove_empty=False):
     rows = []
     for path in paths:
         rows.extend(base_run.read_csv(path))
     if rows:
         base_run.save_csv(destination, rows)
+    elif remove_empty:
+        destination.unlink(missing_ok=True)
 
 
 def _cached_alignment(a, cfg, layer, rotation_rank, stamp):
     root = _variant_root(a, rotation_rank) / "alignment"
     marker = root / f"layer_{layer}.complete.json"
-    return base_run.is_complete(marker, _layer_config(a, cfg, layer, rotation_rank, stamp))
+    if stamp is None or not base_run.is_complete(marker, _layer_config(a, cfg, layer, rotation_rank, stamp)):
+        return False
+    if a.methods == SELECTIVE:
+        spectrum_marker = a.output_dir / "q_minus_i_spectrum" / f"layer_{layer}.complete.json"
+        return base_run.is_complete(spectrum_marker, _selective_spectrum_config(a, stamp))
+    return True
+
+
+def _selective_spectrum_config(a, stamp):
+    return {"source_rotation": stamp, "method": a.methods,
+            "svd_driver": a.svd_driver, "device": a.device}
 
 
 def _cached_q_spectrum(a, cfg, layer, stamp):
@@ -224,15 +312,17 @@ def _fit_weight_projection(a, layer, key, device, original, rotations, pending,
                            active, transforms, diagnostics, spectra, weight_spectra,
                            cached_spectra):
     n = original[0].shape[1]
-    prepared = []
-    for i, weight in enumerate(tqdm(original, desc=f"[W(Q-I) SVD] {key}", leave=False)):
+    selected = sorted(active) if a.methods == SELECTIVE else range(len(original))
+    prepared = {}
+    for i in tqdm(selected, desc=f"[W(Q-I) SVD] {key}", leave=False):
+        weight = original[i]
         cached = rotations[i]
         q = None if cached is None else cached.squeeze(0).to(device=device, dtype=torch.float32)
         name = f"{key}_{i}"
         started = time.perf_counter()
         if name in cached_spectra:
             q_singular = torch.from_numpy(cached_spectra[name])
-            q_source = "legacy_cache"
+            q_source = "selective_cache" if a.methods == SELECTIVE else "legacy_cache"
         elif q is None:
             q_singular = torch.zeros(n)
             q_source = "identity"
@@ -265,7 +355,7 @@ def _fit_weight_projection(a, layer, key, device, original, rotations, pending,
             if i not in active:
                 metrics["rotation_storage_bytes"] = 0
                 metrics["rotation_macs_per_token"] = 0
-            metrics.update({"layer": layer, "method": method_id(rank, WEIGHT),
+            metrics.update({"layer": layer, "method": method_id(rank, a.methods),
                 "rotation_rank_requested": rank, "projection": key, "expert": i,
                 "singleton": i not in active, "execution_device": str(device),
                 "zero_deviation": not bool(torch.count_nonzero(q_singular)),
@@ -276,44 +366,52 @@ def _fit_weight_projection(a, layer, key, device, original, rotations, pending,
                 "shared_setup_seconds": fit.setup_seconds,
                 "factorization_seconds": factor_seconds,
                 "approximation_seconds": factor_seconds})
+            if a.methods == SELECTIVE:
+                metrics["rank_fit_and_diagnostics_seconds"] = time.perf_counter() - started
             diagnostics[rank].append(metrics)
-        prepared.append((fit.projected_weight.cpu(), cpu_factors))
+        prepared[i] = (fit.projected_weight.cpu(), cpu_factors)
         del fit, q, factors
     return prepared
 
 
 def _weight_aligned_projection(original, prepared, rank, device, rows):
-    aligned = []
-    for i, (weight, (a_max, factors)) in enumerate(zip(original, prepared)):
+    aligned = list(original)
+    for row, (i, (a_max, factors)) in zip(rows, prepared.items()):
         started = time.perf_counter()
         factor = factors[rank]
-        if factor is None:
-            aligned.append(weight)
-        else:
+        if factor is not None:
             p, r = (factor[key].to(device) for key in ("p", "r"))
             a = a_max[:, :p.shape[1]].to(device)
-            aligned.append((weight.to(device) + (a @ r - a) @ p.T).cpu())
-        rows[i]["alignment_seconds"] = time.perf_counter() - started
+            aligned[i] = (original[i].to(device) + (a @ r - a) @ p.T).cpu()
+        row["alignment_seconds"] = time.perf_counter() - started
     return aligned
 
 
-def _cosine_retention_rows(a, matrix, active, method, rank, layer, key):
-    root = a.source_dir / "alignment_matrices"
-    paths = [root / source / f"layer_{layer}" / key / stage / "matrices.npz"
-             for source, stage in (("original", "before"), ("gpafull", "after"))]
-    if not all(path.is_file() for path in paths):
-        return []
-    with np.load(paths[0]) as none, np.load(paths[1]) as full:
-        arrays = (none["cosine"], matrix["cosine"], full["cosine"])
+def _cosine_retention_rows(a, matrix, active, method, rank, layer, key, *, reference=None):
+    within = []
+    if reference is None:
+        root = a.source_dir / "alignment_matrices"
+        paths = [root / source / f"layer_{layer}" / key / stage / "matrices.npz"
+                 for source, stage in (("original", "before"), ("gpafull", "after"))]
+        if not all(path.is_file() for path in paths):
+            return []
+        with np.load(paths[0]) as none, np.load(paths[1]) as full:
+            reference = (none["cosine"], full["cosine"])
+    else:
+        within = [("within_group", [pair for group in a.layer_groups[str(layer)]
+                   for pair in combinations(group, 2)])]
+    arrays = (reference[0], matrix["cosine"], reference[1])
     rows = []
-    for scope, indices in (("all", range(len(arrays[0]))), ("non_singleton", sorted(active))):
-        i, j = np.triu_indices(len(indices), k=1)
-        if not len(i):
+    scopes = [("all", combinations(range(len(arrays[0])), 2)),
+              ("non_singleton", combinations(sorted(active), 2)), *within]
+    for scope, pairs in scopes:
+        pairs = list(pairs)
+        if not pairs:
             continue
-        indices = np.asarray(indices)
-        low, approx, high = [float(x[indices[i], indices[j]].mean()) for x in arrays]
+        i, j = np.asarray(pairs).T
+        low, approx, high = [float(x[i, j].mean()) for x in arrays]
         rows.append({"method": method, "rotation_rank": rank, "layer": layer,
-                     "projection": key, "scope": scope, "expert_pairs": len(i),
+                     "projection": key, "scope": scope, "expert_pairs": len(pairs),
                      "cosine_none": low, "cosine_approx": approx, "cosine_full": high,
                      "full_gpa_cosine_improvement_retention":
                          (approx - low) / (high - low) if abs(high - low) > 1e-12 else None})
@@ -327,38 +425,130 @@ def _save_spectrum(path, spectra):
     os.replace(tmp, path)
 
 
+def _fit_selective_full_gpa(a, model, cfg, layer):
+    config = _selective_gpa_config(a, cfg, layer)
+    active = config["active_experts"]
+    settings = config["gpa"]
+    fit_args = argparse.Namespace(gpa_solver=settings["solver"],
+        gpa_polar_backend=settings["polar_backend"], full_gpa_svd_driver=settings["svd_driver"],
+        full_gpa_expert_chunk_size=settings["expert_chunk_size"], full_gpa_device=settings["device"])
+    root = a.output_dir / SELECTIVE_FULL
+    path = root / f"layer_{layer}.pt"
+    marker = path.with_suffix(".complete.json")
+    marker.unlink(missing_ok=True)
+    rotations, metadata, required = {}, {}, []
+    for key in PROJECTIONS:
+        original = base_run.read_weights(model, layer, key, cfg)
+        full_weights = list(original)
+        rotations[key] = [None] * len(original)
+        if active:
+            qs, weights, gpa, seconds, device = base_run._gpa_fit(
+                [original[i] for i in active], fit_args, "gpafull", layer, key)
+            for i, q, weight in zip(active, qs, weights, strict=True):
+                rotations[key][i] = q
+                full_weights[i] = weight
+            del qs, weights
+        else:
+            gpa, seconds, device = {}, 0., "none"
+        metadata[key] = {"gpa": gpa, "full_gpa_seconds": seconds, "execution_device": device,
+                         "full_gpa_peak_gpu_allocated_bytes": gpa.get("gpu_peak_allocated_bytes", 0)}
+        center = sum(original) / len(original)
+        before = similarity_metrics(original, reference_center=center, top_k=cfg["singular_top_k"])
+        full = (similarity_metrics(full_weights, reference_center=center, top_k=cfg["singular_top_k"])
+                if active else before)
+        for stage, matrices in (("original", before), ("full", full)):
+            metrics = root / f"layer_{layer}_{key}_{stage}.npz"
+            _save_spectrum(metrics, matrices)
+            required.append(metrics)
+        del original, full_weights, center
+    meta_path = root / f"layer_{layer}_metadata.json"
+    total = cfg["architecture"]["num_experts"]
+    base_run.atomic_json(meta_path, {"config": config, "projections": metadata,
+        "counts": {"total_expert_count": total, "singleton_expert_count": total - len(active),
+                   "non_singleton_expert_count": len(active), "gpa_processed_expert_count": len(active),
+                   "skipped_expert_count": total - len(active)}})
+    atomic_torch(path, {"config": config, "rotations": rotations})
+    base_run.mark_complete(marker, config, [path, meta_path, *required])
+
+
 def align(a, model, cfg, groups):
     """Fit a shared basis per expert/projection and write independent rank artifacts."""
+    selective = a.methods == SELECTIVE
+    weight_aware = a.methods in (WEIGHT, SELECTIVE)
     for layer in tqdm(a.layers, desc="[gpaapprox align]", unit="layer"):
-        source, stamp = _source_rotation(a, cfg, layer)
+        source, stamp = _rotation_source(a, cfg, layer, load=not selective)
+        if stamp is None:
+            _fit_selective_full_gpa(a, model, cfg, layer)
+            _, stamp = _rotation_source(a, cfg, layer, load=False)
         pending = [rank for rank in a.rotation_ranks
                    if not (a.resume and _cached_alignment(a, cfg, layer, rank, stamp))]
         if not pending:
             continue
-        active = {i for group in groups[str(layer)] if len(group) > 1 for i in group}
+        active = set(_active_experts(groups[str(layer)]))
+        references = {}
+        profiles = {rank: [] for rank in pending}
+        if selective:
+            source, stamp = _rotation_source(a, cfg, layer)
+            full_root = a.output_dir / SELECTIVE_FULL
+            full_meta = json.loads((full_root / f"layer_{layer}_metadata.json").read_text())
         transforms = {rank: {key: [None] * cfg["architecture"]["num_experts"]
                              for key in PROJECTIONS} for rank in pending}
         diagnostics = {rank: [] for rank in pending}
         aligned = {rank: {} for rank in pending}
         spectra, weight_spectra = {}, {}
-        weight_aware = a.methods == WEIGHT
-        cached_spectra = _cached_q_spectrum(a, cfg, layer, stamp) if weight_aware else {}
+        spectrum_path = a.output_dir / "q_minus_i_spectrum" / f"layer_{layer}.npz"
+        weight_spectrum_path = a.output_dir / "weight_deviation_spectrum" / f"layer_{layer}.npz"
+        spectrum_marker = spectrum_path.with_suffix(".complete.json")
+        spectrum_config = _selective_spectrum_config(a, stamp)
+        spectra_ready = selective and base_run.is_complete(spectrum_marker, spectrum_config)
+        cached_spectra = _cached_q_spectrum(a, cfg, layer, stamp) if a.methods == WEIGHT else {}
+        if spectra_ready:
+            with np.load(spectrum_path) as data:
+                cached_spectra = dict(data)
         for key in tqdm(PROJECTIONS, desc=f"[gpaapprox] layer {layer}", leave=False):
             original = base_run.read_weights(model, layer, key, cfg)
             n = original[0].shape[1]
-            device = base_run.work_device(n * n * 24,
-                stage=f"approx layer {layer} {key}", requested=a.device)
+            device = (torch.device("cpu") if selective and not active else
+                      base_run.work_device(n * n * 24,
+                          stage=f"approx layer {layer} {key}", requested=a.device))
             if weight_aware:
+                if selective:
+                    references[key] = []
+                    for stage in ("original", "full"):
+                        with np.load(full_root / f"layer_{layer}_{key}_{stage}.npz") as data:
+                            references[key].append(dict(data))
+                    if device.type == "cuda":
+                        torch.cuda.reset_peak_memory_stats(device)
                 prepared = _fit_weight_projection(
                     a, layer, key, device, original, source[key], pending, active,
                     transforms, diagnostics, spectra, weight_spectra, cached_spectra)
                 center = sum(original) / len(original)
+                profile_rows = {}
                 for rank in pending:
+                    rows = diagnostics[rank][-len(prepared):] if prepared else []
                     weights = _weight_aligned_projection(
-                        original, prepared, rank, device, diagnostics[rank][-len(original):])
-                    aligned[rank][key] = similarity_metrics(
-                        weights, reference_center=center, top_k=cfg["singular_top_k"])
+                        original, prepared, rank, device, rows)
+                    if selective:
+                        shared = sum(row["q_minus_i_svd_seconds"] + row["weight_deviation_svd_seconds"] +
+                                     row["shared_setup_seconds"] for row in rows)
+                        rank_seconds = sum(row["rank_fit_and_diagnostics_seconds"] + row["alignment_seconds"]
+                                           for row in rows)
+                        profile_rows[rank] = {
+                            "method": method_id(rank, a.methods), "rotation_rank": rank,
+                            "layer": layer, "projection": key, **full_meta["counts"],
+                            "full_gpa_seconds": full_meta["projections"][key]["full_gpa_seconds"],
+                            "full_gpa_peak_gpu_allocated_bytes":
+                                full_meta["projections"][key]["full_gpa_peak_gpu_allocated_bytes"],
+                            "shared_approximation_seconds": shared,
+                            "rank_approximation_seconds": rank_seconds,
+                            "rotation_approximation_seconds": shared + rank_seconds}
+                    aligned[rank][key] = (references[key][0] if selective and (rank == 0 or not active)
+                        else similarity_metrics(weights, reference_center=center, top_k=cfg["singular_top_k"]))
                     del weights
+                if selective:
+                    peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0
+                    for rank, row in profile_rows.items():
+                        profiles[rank].append({**row, "approximation_peak_gpu_allocated_bytes": peak})
                 del original, prepared, center
                 continue
             cached_bases = []
@@ -419,23 +609,36 @@ def align(a, model, cfg, groups):
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-        spectrum_path = a.output_dir / "q_minus_i_spectrum" / f"layer_{layer}.npz"
-        _save_spectrum(spectrum_path, spectra)
-        if weight_aware:
-            weight_spectrum_path = a.output_dir / "weight_deviation_spectrum" / f"layer_{layer}.npz"
-            _save_spectrum(weight_spectrum_path, weight_spectra)
+        if not spectra_ready:
+            _save_spectrum(spectrum_path, spectra)
+            if weight_aware:
+                _save_spectrum(weight_spectrum_path, weight_spectra)
+            if selective:
+                base_run.mark_complete(spectrum_marker, spectrum_config,
+                                       [spectrum_path, weight_spectrum_path])
         for rank in pending:
             root = _variant_root(a, rank) / "alignment"
             name = method_id(rank, a.methods)
             path = root / f"layer_{layer}.pt"
+            marker = path.with_suffix(".complete.json")
+            if selective:
+                marker.unlink(missing_ok=True)
             payload = {"format": FORMAT, "method": name, "layer": layer,
                        "source_digest": base_run.digest(cfg),
                        "source_rotation": stamp, "rotation_rank": rank,
                        "rotations": transforms[rank]}
             atomic_torch(path, payload)
             metrics_path = root / f"layer_{layer}_rotation_metrics.csv"
-            base_run.save_csv(metrics_path, diagnostics[rank])
-            required = [path, metrics_path, spectrum_path]
+            required = [path, spectrum_path]
+            if diagnostics[rank]:
+                base_run.save_csv(metrics_path, diagnostics[rank])
+                required.append(metrics_path)
+            elif selective:
+                metrics_path.unlink(missing_ok=True)
+            if selective:
+                profile_path = root / f"layer_{layer}_selective_profile.csv"
+                base_run.save_csv(profile_path, profiles[rank])
+                required.append(profile_path)
             alignment_rows, retention_rows = [], []
             if weight_aware:
                 required.append(weight_spectrum_path)
@@ -447,18 +650,24 @@ def align(a, model, cfg, groups):
                 np.savez_compressed(tmp, **matrix)
                 os.replace(tmp, npz)
                 required.append(npz)
+                before, full = references.get(key, (None, None))
+                cosine_reference = (before["cosine"], full["cosine"]) if selective else None
                 if weight_aware:
                     retention_rows.extend(_cosine_retention_rows(
-                        a, matrix, active, name, rank, layer, key))
-                for metric_name, values in matrix.items():
-                    selected = (values[np.triu_indices(len(values), k=1)]
-                                if values.ndim == 2 else values)
-                    alignment_rows.append({"method": name, "rotation_rank": rank,
-                        "layer": layer, "projection": key, "stage": "after",
-                        "metric": metric_name, "mean": float(np.mean(selected)),
-                        "std": float(np.std(selected)),
-                        **({"fixed_center_reference": "original_expert_mean"}
-                           if weight_aware and metric_name == "distance_fixed_center" else {})})
+                        a, matrix, active, name, rank, layer, key, reference=cosine_reference))
+                stages = [("after", matrix)]
+                if selective:
+                    stages.extend([("original", before), (SELECTIVE_FULL, full)])
+                for stage, matrices in stages:
+                    for metric_name, values in matrices.items():
+                        selected = (values[np.triu_indices(len(values), k=1)]
+                                    if values.ndim == 2 else values)
+                        alignment_rows.append({"method": name, "rotation_rank": rank,
+                            "layer": layer, "projection": key, "stage": stage,
+                            "metric": metric_name, "mean": float(np.mean(selected)) if selected.size else None,
+                            "std": float(np.std(selected)) if selected.size else None,
+                            **({"fixed_center_reference": "original_expert_mean"}
+                               if weight_aware and metric_name == "distance_fixed_center" else {})})
                 distances = directory / "center_distances.csv"
                 base_run.save_csv(distances, [{"method": name, "rotation_rank": rank,
                     "layer": layer, "projection": key, "expert": i,
@@ -478,23 +687,25 @@ def align(a, model, cfg, groups):
                 retention_path = root / f"layer_{layer}_cosine_retention.csv"
                 base_run.save_csv(retention_path, retention_rows)
                 required.append(retention_path)
-            base_run.mark_complete(root / f"layer_{layer}.complete.json",
+            base_run.mark_complete(marker,
                 _layer_config(a, cfg, layer, rank, stamp), required)
         del source, transforms, diagnostics, aligned, spectra
         gc.collect()
     for rank in a.rotation_ranks:
         valid = [layer for layer in cfg["layers"] if _cached_alignment(a, cfg,
-            layer, rank, _source_rotation(a, cfg, layer, load=False)[1])]
+            layer, rank, _rotation_source(a, cfg, layer, load=False)[1])]
         for filename, summary in (("rotation_metrics.csv", "rotation_metrics.csv"),
                                   ("metrics.csv", "alignment_summary.csv")):
             paths = [_variant_root(a, rank) / "alignment" /
                      f"layer_{layer}_{filename}" for layer in valid]
-            _summarize_csv(paths, _variant_root(a, rank) / summary)
+            _summarize_csv(paths, _variant_root(a, rank) / summary, remove_empty=selective)
 
 
 def _compression_complete(a, cfg, layer, rotation_rank, stamp):
     root = _variant_root(a, rotation_rank) / "compression"
-    return base_run.is_complete(root / f"layer_{layer}.complete.json",
+    if a.methods == SELECTIVE and not _cached_alignment(a, cfg, layer, rotation_rank, stamp):
+        return False
+    return stamp is not None and base_run.is_complete(root / f"layer_{layer}.complete.json",
         _compression_config(a, cfg, layer, rotation_rank, stamp))
 
 
@@ -519,7 +730,7 @@ def _rebuild_compression_summaries(a, cfg):
         for filename, summary in zip(files, names):
             paths = []
             for layer in cfg["layers"]:
-                _, stamp = _source_rotation(a, cfg, layer, load=False)
+                _, stamp = _rotation_source(a, cfg, layer, load=False)
                 if _compression_complete(a, cfg, layer, rotation_rank, stamp):
                     paths.append(root / "compression" / f"layer_{layer}" / filename)
             _summarize_csv(paths, root / summary)
@@ -531,11 +742,14 @@ def compress(a, model, cfg, groups):
         root = _variant_root(a, rotation_rank)
         method = method_id(rotation_rank, a.methods)
         for layer in tqdm(a.layers, desc=f"[compress] {method}", leave=False):
-            _, stamp = _source_rotation(a, cfg, layer, load=False)
+            _, stamp = _rotation_source(a, cfg, layer, load=False)
             if a.resume and _compression_complete(a, cfg, layer, rotation_rank, stamp):
                 continue
             if not _cached_alignment(a, cfg, layer, rotation_rank, stamp):
                 raise FileNotFoundError(f"complete approximate alignment required: {method} layer {layer}")
+            marker = root / "compression" / f"layer_{layer}.complete.json"
+            if a.methods == SELECTIVE:
+                marker.unlink(missing_ok=True)
             transform = torch.load(root / "alignment" / f"layer_{layer}.pt",
                                    map_location="cpu", weights_only=False)
             if (transform["source_rotation"] != stamp or transform["rotation_rank"] != rotation_rank
@@ -702,8 +916,7 @@ def compress(a, model, cfg, groups):
                 target = layer_dir / filename
                 base_run.save_csv(target, records)
                 paths.append(target)
-            base_run.mark_complete(root / "compression" / f"layer_{layer}.complete.json",
-                _compression_config(a, cfg, layer, rotation_rank, stamp), paths)
+            base_run.mark_complete(marker, _compression_config(a, cfg, layer, rotation_rank, stamp), paths)
             del state, transform, info, cal, held, spectrum
             gc.collect()
         _rebuild_compression_summaries(a, cfg)
@@ -715,7 +928,7 @@ def _install_dense(model, a, cfg, rotation_rank, residual_rank):
     from accelerate.hooks import remove_hook_from_module
     root = _variant_root(a, rotation_rank)
     for layer in a.layers:
-        _, stamp = _source_rotation(a, cfg, layer, load=False)
+        _, stamp = _rotation_source(a, cfg, layer, load=False)
         if not _compression_complete(a, cfg, layer, rotation_rank, stamp):
             raise FileNotFoundError(f"incomplete compression: {method_id(rotation_rank, a.methods)} layer {layer}")
         state = torch.load(root / "compression" / f"layer_{layer}.pt",
@@ -745,18 +958,21 @@ def _install_dense(model, a, cfg, rotation_rank, residual_rank):
 
 
 def _eval_signature(a, cfg, rotation_rank, residual_rank):
-    checkpoint_markers = []
+    checkpoint_markers, source_rotations = [], []
     for layer in a.layers:
-        _, stamp = _source_rotation(a, cfg, layer, load=False)
+        _, stamp = _rotation_source(a, cfg, layer, load=False)
         marker = _variant_root(a, rotation_rank) / "compression" / f"layer_{layer}.complete.json"
         if not _compression_complete(a, cfg, layer, rotation_rank, stamp):
             raise FileNotFoundError(f"incomplete compression checkpoint: {marker}")
-        checkpoint_markers.append(base_run.digest(json.loads(marker.read_text())))
+        provenance = json.loads(marker.read_text())
+        if a.methods == SELECTIVE:
+            provenance["checkpoint"] = _artifact_stamp(marker.with_name(f"layer_{layer}.pt"))
+        checkpoint_markers.append(base_run.digest(provenance))
+        source_rotations.append(stamp)
     return {"format": FORMAT, "source_digest": base_run.digest(cfg),
             "method": method_id(rotation_rank, a.methods), "rotation_rank": rotation_rank,
             "residual_rank": residual_rank, "layers": a.layers,
-            "source_rotations": [_source_rotation(a, cfg, layer, load=False)[1]
-                                 for layer in a.layers],
+            "source_rotations": source_rotations,
             "checkpoint_markers": checkpoint_markers,
             "tasks": a.task, "eval_limit": a.eval_limit,
             "eval_batch_size": a.eval_batch_size, "evaluation": "dense-bf16-v1"}
@@ -838,7 +1054,7 @@ def benchmark_forward(a, cfg):
     layer = a.layers[0]
     if rotation_rank not in a.rotation_ranks or residual_rank not in a.ranks:
         raise ValueError("benchmark ranks must be among configured rotation/residual ranks")
-    _, stamp = _source_rotation(a, cfg, layer, load=False)
+    _, stamp = _rotation_source(a, cfg, layer, load=False)
     if not _compression_complete(a, cfg, layer, rotation_rank, stamp):
         raise FileNotFoundError("complete approximate compression required for benchmark")
     state = torch.load(_variant_root(a, rotation_rank) / "compression" /
@@ -848,8 +1064,8 @@ def benchmark_forward(a, cfg):
     if expert < 0:
         expert = next((i for i, parts in experts.items()
                        if parts["gate"]["rotation"] is not None),
-                      next(i for i, parts in experts.items()
-                           if not parts["gate"]["singleton"]))
+                      next((i for i, parts in experts.items()
+                            if not parts["gate"]["singleton"]), next(iter(experts))))
     if expert not in experts:
         raise ValueError("benchmark expert is not in the layer")
     info, _, _ = _load_calibration(a, cfg, layer)
@@ -907,7 +1123,7 @@ def _mean(rows, field):
 
 def _cosine_retention_summary(rows):
     summary = []
-    for scope in ("all", "non_singleton"):
+    for scope in ("all", "non_singleton", "within_group"):
         for key in (*PROJECTIONS, "all"):
             subset = [row for row in rows if row["scope"] == scope and
                       (key == "all" or row["projection"] == key)]
@@ -974,13 +1190,14 @@ def _legacy_comparison(a, cfg):
 def report(a, cfg):
     """Comparable source/approximate summaries, per-projection rows and plots."""
     rotation_rows, projection_rows, compression_projection_rows, comparison = [], [], [], []
-    retention_rows, retention_summary = [], []
-    weight_aware = a.methods == WEIGHT
+    retention_rows, retention_summary, profile_summary = [], [], []
+    selective = a.methods == SELECTIVE
+    weight_aware = a.methods in (WEIGHT, SELECTIVE)
     for rank in a.rotation_ranks:
         root = _variant_root(a, rank)
         valid_layers, compressed_layers = [], []
-        for layer in cfg["layers"]:
-            _, stamp = _source_rotation(a, cfg, layer, load=False)
+        for layer in (a.layers if selective else cfg["layers"]):
+            _, stamp = _rotation_source(a, cfg, layer, load=False)
             if _cached_alignment(a, cfg, layer, rank, stamp):
                 valid_layers.append(layer)
                 if _compression_complete(a, cfg, layer, rank, stamp):
@@ -992,8 +1209,12 @@ def report(a, cfg):
         rank_retention = _cosine_retention_summary(retention)
         retention_rows.extend(retention)
         retention_summary.extend(rank_retention)
-        rotations = [r for r in base_run.read_csv(root / "rotation_metrics.csv")
-                     if int(r["layer"]) in valid]
+        profile = [row for layer in valid_layers for row in base_run.read_csv(
+            root / "alignment" / f"layer_{layer}_selective_profile.csv")] if selective else []
+        profile_summary.extend(profile)
+        rotations = ([r for layer in valid_layers for r in base_run.read_csv(
+            root / "alignment" / f"layer_{layer}_rotation_metrics.csv")] if selective else
+            [r for r in base_run.read_csv(root / "rotation_metrics.csv") if int(r["layer"]) in valid])
         rotation_rows.extend(rotations)
         for key in PROJECTIONS:
             subset = [r for r in rotations if r["projection"] == key]
@@ -1028,6 +1249,8 @@ def report(a, cfg):
                        if int(r["layer"]) in compressed]
         alignment_metrics = [r for r in base_run.read_csv(root / "alignment_summary.csv")
                              if int(r["layer"]) in valid]
+        base_metrics = [r for r in base_run.read_csv(root / "base_summary.csv")
+                        if int(r["layer"]) in compressed] if selective else []
         storage = [r for r in base_run.read_csv(root / "storage_summary.csv")
                    if int(r["layer"]) in compressed]
         ffn = [r for r in base_run.read_csv(root / "expert_ffn_summary.csv")
@@ -1043,8 +1266,24 @@ def report(a, cfg):
                 row["compressed_layers"] = len(compressed_layers)
                 row["fixed_center_reference"] = "original_expert_mean"
                 for item in rank_retention:
-                    row[f"{item['scope']}_{item['projection']}_full_gpa_cosine_improvement_retention"] = (
-                        item["full_gpa_cosine_improvement_retention"])
+                    prefix = f"{item['scope']}_{item['projection']}"
+                    row[f"{prefix}_full_gpa_cosine_improvement_retention"] = item[
+                        "full_gpa_cosine_improvement_retention"]
+                    if selective:
+                        for field in ("cosine_none", "cosine_full", "cosine_approx", "expert_pairs"):
+                            row[f"{prefix}_{field}"] = item[field]
+            if profile:
+                for field in ("total_expert_count", "singleton_expert_count", "non_singleton_expert_count",
+                              "gpa_processed_expert_count", "skipped_expert_count"):
+                    row[field] = sum(int(r[field]) for r in profile if r["projection"] == PROJECTIONS[0])
+                for field in ("full_gpa_seconds", "shared_approximation_seconds",
+                              "rank_approximation_seconds", "rotation_approximation_seconds"):
+                    row[field] = sum(float(r[field]) for r in profile)
+                for field in ("full_gpa_peak_gpu_allocated_bytes", "approximation_peak_gpu_allocated_bytes"):
+                    row[field] = max(int(r[field]) for r in profile)
+            if base_metrics:
+                for field in ("base_weight_relative_l2_fp32", "base_calibration_l2_fp32", "base_heldout_l2_fp32"):
+                    row[field] = _mean(base_metrics, field)
             for field in ("residual_norm_ratio", "energy_retention",
                           "final_weight_relative_l2_bf16", "final_calibration_l2_bf16",
                           "final_heldout_l2_bf16", "theoretical_weight_relative_l2_fp32"):
@@ -1063,11 +1302,12 @@ def report(a, cfg):
                             ("residual_norm_ratio", "energy_retention",
                              "final_weight_relative_l2_bf16", "final_calibration_l2_bf16",
                              "final_heldout_l2_bf16")}})
-            for metric in ("cosine", "cka", "frobenius", "normalized_frobenius",
-                           "left_topk", "right_topk", "distance_fixed_center",
-                           "distance_own_center"):
-                row[f"alignment_after_{metric}"] = _mean(
-                    [r for r in alignment_metrics if r["metric"] == metric], "mean")
+            stages = ("after", "original", SELECTIVE_FULL) if selective else ("after",)
+            for stage in stages:
+                for metric in ("cosine", "cka", "frobenius", "normalized_frobenius",
+                               "left_topk", "right_topk", "distance_fixed_center", "distance_own_center"):
+                    row[f"alignment_{stage}_{metric}"] = _mean([r for r in alignment_metrics
+                        if r["stage"] == stage and r["metric"] == metric], "mean")
             row["calibration_ffn_relative_l2"] = _mean(
                 [r for r in ffn_subset if r["split"] == "calibration"],
                 "final_ffn_relative_l2")
@@ -1103,6 +1343,9 @@ def report(a, cfg):
     if weight_aware:
         base_run.save_csv(a.output_dir / "cosine_retention_by_layer.csv", retention_rows)
         base_run.save_csv(a.output_dir / "cosine_retention_summary.csv", retention_summary)
+    if selective:
+        base_run.save_csv(a.output_dir / "selective_alignment_profile.csv", profile_summary)
+    elif weight_aware:
         comparison.extend(_legacy_comparison(a, cfg))
     source_rows = base_run.read_csv(a.source_dir / "summary.csv")
     for row in source_rows:
@@ -1124,6 +1367,13 @@ def report(a, cfg):
         lines[0] = "# Weight-aware Approximate Full GPA"
         lines[6:6] = ["Fixed-center distances use the original expert-weight mean. "
                       "Legacy approximate GPA distances to the aligned mean are labeled separately.", ""]
+    if selective:
+        lines[0] = "# Weight-aware Approximate Selective Full GPA"
+        lines[6:8] = ["Full GPA fits one center per layer and projection across all non-singleton experts. "
+                      "Cosine retention uses this selective Full GPA reference. Singleton weights enter "
+                      "all-expert metrics in their original coordinates.", "",
+                      "See `selective_alignment_profile.csv` for expert counts and timings. "
+                      "Full GPA and shared approximation timings are reused across rank rows.", ""]
     for row in comparison:
         def fmt(field):
             value = row.get(field)
@@ -1147,7 +1397,7 @@ def _plots(a, comparison, projection_rows, cfg):
     metrics = [("deviation_energy_retention", "Q-I spectral energy retained"),
                ("aligned_weight_relative_l2", "Aligned weight relative L2"),
                ("rotation_storage_bytes", "Rotation bytes per expert projection")]
-    if a.methods == WEIGHT:
+    if a.methods in (WEIGHT, SELECTIVE):
         metrics += [("weight_deviation_energy_retention", "W(Q-I) spectral energy retained"),
                     ("q_minus_i_projected_energy_retention", "Q-I energy in the weight-aware subspace")]
     for field, ylabel in metrics:
@@ -1189,7 +1439,7 @@ def _plots(a, comparison, projection_rows, cfg):
         fig.savefig(out / f"q_minus_i_spectrum_{key}.png", dpi=300)
         fig.savefig(out / f"q_minus_i_spectrum_{key}.pdf")
         plt.close(fig)
-    if a.methods == WEIGHT:
+    if a.methods in (WEIGHT, SELECTIVE):
         _plot_weight_comparisons(a, cfg, comparison, out, plt)
         return
     fig, ax = plt.subplots(figsize=(7, 5))
@@ -1212,8 +1462,8 @@ def _plot_weight_comparisons(a, cfg, comparison, out, plt):
     for directory, label in (("q_minus_i_spectrum", "Q − I"),
                              ("weight_deviation_spectrum", "W(Q − I)")):
         spectra = {key: [] for key in PROJECTIONS}
-        for layer in cfg["layers"]:
-            _, stamp = _source_rotation(a, cfg, layer, load=False)
+        for layer in (a.layers if a.methods == SELECTIVE else cfg["layers"]):
+            _, stamp = _rotation_source(a, cfg, layer, load=False)
             if not any(_cached_alignment(a, cfg, layer, rank, stamp) for rank in a.rotation_ranks):
                 continue
             with np.load(a.output_dir / directory / f"layer_{layer}.npz") as data:
@@ -1242,7 +1492,8 @@ def _plot_weight_comparisons(a, cfg, comparison, out, plt):
         rows = [row for row in comparison if str(row.get("residual_rank")) == str(residual)
                 and row.get("effective_bpw") not in (None, "")
                 and row.get("average_accuracy") not in (None, "")]
-        for prefix, label in ((LEGACY, "Approximate GPA"), (WEIGHT, "Weight-aware GPA")):
+        for prefix, label in ((LEGACY, "Approximate GPA"), (WEIGHT, "Weight-aware GPA"),
+                              (SELECTIVE, "Weight-aware Selective GPA")):
             variants = sorted((row for row in rows if row["method"].startswith(prefix + "_r")),
                               key=lambda row: int(row["rotation_rank"]))
             if variants:
@@ -1267,11 +1518,7 @@ def _plot_weight_comparisons(a, cfg, comparison, out, plt):
         plt.close(fig)
 
 
-def main(argv=None):
-    a = arguments(argv)
-    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    cfg = _source(a)
-    a.output_dir.mkdir(parents=True, exist_ok=True)
+def _run(a, cfg):
     base_run.check_manifest(a.output_dir / "manifest.json", _manifest(a, cfg), a.resume)
     if a.mode == "report":
         report(a, cfg)
@@ -1279,13 +1526,15 @@ def main(argv=None):
     if a.mode == "benchmark-forward":
         print(benchmark_forward(a, cfg))
         return
-    groups = _source_grouping(a, cfg) if a.mode in ("align", "compress", "sweep") else None
+    groups = None
+    if a.mode in ("align", "compress", "sweep"):
+        groups = a.layer_groups if a.methods == SELECTIVE else _source_grouping(a, cfg)
     model = None
     needs_model = a.mode in ("align", "compress", "sweep")
-    if needs_model and a.methods == WEIGHT and a.resume:
+    if needs_model and a.methods in (WEIGHT, SELECTIVE) and a.resume:
         stages = {"align": (_cached_alignment,), "compress": (_compression_complete,),
                   "sweep": (_cached_alignment, _compression_complete)}[a.mode]
-        stamps = {layer: _source_rotation(a, cfg, layer, load=False)[1] for layer in a.layers}
+        stamps = {layer: _rotation_source(a, cfg, layer, load=False)[1] for layer in a.layers}
         needs_model = any(not complete(a, cfg, layer, rank, stamps[layer])
                           for complete in stages for layer in a.layers for rank in a.rotation_ranks)
     if needs_model:
@@ -1305,6 +1554,19 @@ def main(argv=None):
     if a.mode == "eval" or (a.mode == "sweep" and not a.skip_eval):
         evaluate(a, cfg)
         report(a, cfg)
+
+
+def main(argv=None):
+    a = arguments(argv)
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    cfg = _source(a)
+    a.output_dir.mkdir(parents=True, exist_ok=True)
+    if a.methods == SELECTIVE:
+        with (a.output_dir / ".experiment.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _run(a, cfg)
+    else:
+        _run(a, cfg)
 
 
 if __name__ == "__main__":

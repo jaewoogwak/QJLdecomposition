@@ -1,0 +1,19 @@
+|    Tasks    |Version|Filter|n-shot| Metric |Value |   |Stderr|
+|-------------|------:|------|-----:|--------|-----:|---|-----:|
+|arc_challenge|      1|none  |     0|acc     |0.3353|±  |0.0138|
+|             |       |none  |     0|acc_norm|0.3643|±  |0.0141|
+|arc_easy     |      1|none  |     0|acc     |0.5905|±  |0.0101|
+|             |       |none  |     0|acc_norm|0.5846|±  |0.0101|
+
+
+========================================================================
+Global GPA approximation gpaapprox_weight_selective_r128 residual r128
+========================================================================
+|       Task        |  acc   | acc_norm |
+|-------------------|-------:|---------:|
+| arc_easy          | 0.5905 | 0.5846 |
+| arc_challenge     | 0.3353 | 0.3643 |
+
+avg      = 0.4629      (mean of acc over all tasks)
+avg_norm = 0.4745      (mean of acc_norm over all tasks)
+========================================================================
