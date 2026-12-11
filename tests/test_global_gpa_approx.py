@@ -486,7 +486,8 @@ def test_selective_full_gpa_sweep_without_all_expert_cache(tmp_path, monkeypatch
     assert approx_run._rotation_source(a, cfg, 1, load=False)[1] == other_stamp
 
 
-def test_direct_sweep_modes_and_resume_without_full_gpa(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["sequential", "batched"])
+def test_direct_sweep_modes_and_resume_without_full_gpa(tmp_path, monkeypatch, backend):
     torch.manual_seed(113)
     snapshot = tmp_path / "model"
     model = OlmoeForCausalLM(OlmoeConfig(vocab_size=32, hidden_size=16, intermediate_size=12,
@@ -521,7 +522,8 @@ def test_direct_sweep_modes_and_resume_without_full_gpa(tmp_path, monkeypatch):
     monkeypatch.setattr(original_run, "_gpa_fit", lambda *_: pytest.fail("Full GPA was run"))
     monkeypatch.setattr(approx_run, "_source_rotation", lambda *args, **kwargs: pytest.fail("Full Q was read"))
     monkeypatch.setattr(approx_run, "load_model", lambda *_: (deepcopy(model), object()))
-    fit = approx_run.fit_direct_gpa
+    fit_name = "fit_direct_gpa_batched" if backend == "batched" else "fit_direct_gpa"
+    fit = getattr(approx_run, fit_name)
     fits, evaluations = [], []
     active = [1, 2, 3, 4]
 
@@ -539,18 +541,31 @@ def test_direct_sweep_modes_and_resume_without_full_gpa(tmp_path, monkeypatch):
         evaluations.append(kwargs["output_path"])
         return {"ok": True}
 
-    monkeypatch.setattr(approx_run, "fit_direct_gpa", instrumented_fit)
+    monkeypatch.setattr(approx_run, fit_name, instrumented_fit)
     monkeypatch.setattr(approx_run, "evaluate_fewshot", evaluate)
     monkeypatch.setattr(approx_run, "report_eval_summary", lambda *args, **kwargs: {
         "avg": .5, "avg_norm": .6, "tasks": [["arc_easy", .7, .8], ["arc_challenge", .3, .4]]})
     method = approx_run.DIRECT
     common = ["--source-dir", str(source), "--methods", method, "--rotation-ranks", "0,2",
-              "--ranks", "2", "--device", "cpu", "--direct-outer-iters", "3", "--resume"]
+              "--ranks", "2", "--device", "cpu", "--direct-outer-iters", "3",
+              "--direct-backend", backend, "--direct-expert-chunk-size", "2", "--resume"]
     approx_run.main(["--mode", "sweep", *common])
     assert len(fits) == len(PROJECTIONS) and len(evaluations) == 2
     assert groups_path.read_bytes() == grouping_content
     assert not (source / "alignment/gpafull").exists()
-    out = source / method
+    out = source / (approx_run.DIRECT_BATCHED_ROOT if backend == "batched" else method)
+    manifest_path = out / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["backend"] == backend
+    if backend == "sequential":
+        # A previous manifest has no backend field and keeps all stage keys.
+        del manifest["backend"]
+        original_run.atomic_json(manifest_path, manifest)
+    backend_rows = original_run.read_csv(out / "direct_backend_profile.csv")
+    measured = [row for row in backend_rows if row["rotation_rank"] == "2" and row["layer"] == "0"]
+    assert len(measured) == len(PROJECTIONS)
+    assert {row["backend"] for row in measured} == {backend}
+    assert {row["batch_size_used"] for row in measured} == {"2" if backend == "batched" else "1"}
 
     def variant(rank):
         return out / approx_run.method_id(rank, method)

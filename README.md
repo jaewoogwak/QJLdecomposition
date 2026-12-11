@@ -1267,3 +1267,92 @@ evaluation:
 For a production sweep, use `--layers all --rotation-ranks 0,16,32,64,128,256,512`,
 the default solver settings, and `--task arc_easy,arc_challenge --eval-batch-size 16`.
 Use the default output directory or a fresh output path for those settings.
+
+#### Batched Direct GPA execution
+
+The sequential backend remains the default. Its existing caches still resume
+under `--direct-backend sequential`. The batched backend has a separate
+algorithm fingerprint and defaults to the `gpa_direct_selective_batched`
+output directory. Keep the backend and execution options consistent when
+resuming or running a later stage.
+
+The batched solver holds one center of shape `[m, d]` through an entire outer
+iteration. In each non-anchor batch it uses `Z [B, m, d]`, `P [B, d, r]`,
+`R [B, r, r]`, and a reduced cross matrix `[B, r, r]`. It batches the
+matrix-free skew initialization, reduced SVD, gradient, and thin QR. Each
+expert draws the same shape of random sketch in the same order as the
+sequential backend. The projection-wide rollback and all default optimization
+parameters are shared with the sequential algorithm.
+
+`--direct-expert-chunk-size` is the requested number of concurrent non-anchor
+experts. Compact line search gathers only unresolved experts.
+`--direct-line-search-mode masked` retains the fixed batch shape for comparison
+and masks every state update. Both use FP64 loss reductions and the same
+per-expert acceptance rule. An odd rank can cut a nearly tied skew singular
+pair, and CUDA kernels and SVD drivers can choose different bases within such
+a pair. Compare aligned weights, objective, and reconstruction as well as
+support projectors.
+
+`--direct-memory-mode resident` keeps normalized weights and current factors
+on the GPU for the current projection. Staged mode transfers one batch per
+outer pass and preserves accepted factors on the host. Auto mode prefers
+resident for a given batch size and tries staged before reducing the batch.
+It estimates the normalized weights, old and candidate factors, loss and
+gradient buffers, and QR/SVD workspace against available memory and
+`--gpu-memory-fraction`. A CUDA OOM restarts the projection with the same
+seed and a smaller batch. A failed or nonfinite CUDA SVD is retried with
+`gesvd` on the failing batch or affected subset. Forced CUDA runs stay on
+CUDA.
+
+`direct_backend_profile.csv` records actual batch and memory mode, update and
+fallback counts, and allocator peaks. `alignment_seconds` is CPU wall time for
+the fit, including normalization, transfers, and OOM retries. It excludes
+post-fit alignment diagnostics and compression. `gpu_stream_seconds` is CUDA
+event elapsed time on the fit's stream, which can include time between kernel
+launches. `transfer_seconds` is the sum of stream intervals around copies.
+`initialization_seconds` is host wall time and
+`initialization_stream_seconds` is its stream interval. Detailed profiling
+adds Procrustes, QR, line-search, and P-optimization stream intervals. Line
+search includes QR and Procrustes calls, and P optimization includes line
+search. These nested intervals should not be summed. Detailed event timings
+are resolved at the end of a fit. CUDA linear algebra and compact-mask
+selection can still synchronize internally. Sequential timing retains its existing
+wall-time definitions, and unavailable metrics from legacy caches are blank.
+
+Run a single-layer CUDA smoke with explicit short iteration limits:
+
+```bash
+.venv/bin/python scripts/QJL/run_global_gpa_approx.py \
+  --mode sweep --source-dir results/global_expert_alignment/olmoe_instruct_v2 \
+  --methods gpa_direct_selective --layers 0 --rotation-ranks 0,16 --ranks 128 \
+  --device cuda --direct-backend batched --direct-memory-mode auto \
+  --direct-expert-chunk-size 32 --svd-driver gesvd \
+  --direct-outer-iters 2 --direct-inner-iters 2 --skip-eval --resume \
+  --output-dir /tmp/qjl-direct-batched-smoke
+```
+
+Compare execution settings with one warmup, two repeats, and an optional
+BF16 reconstruction check outside fit timing:
+
+```bash
+.venv/bin/python scripts/QJL/benchmark_direct_gpa.py \
+  --source-dir results/global_expert_alignment/olmoe_instruct_v2 \
+  --output-dir /tmp/qjl-direct-gpa-benchmark \
+  --layer 0 --projections gate up down --ranks 256 --residual-rank 128 \
+  --scenarios sequential batched:4:staged batched:16:resident batched:32:auto \
+    batched:32:resident:gesvdj batched:32:resident:gesvd:masked
+```
+
+Use the default iteration limits for a full sweep:
+
+```bash
+.venv/bin/python scripts/QJL/run_global_gpa_approx.py \
+  --mode sweep --source-dir results/global_expert_alignment/olmoe_instruct_v2 \
+  --methods gpa_direct_selective --layers all \
+  --rotation-ranks 0,16,32,64,128,256,512 --ranks 128 --device cuda \
+  --direct-backend batched --direct-memory-mode auto \
+  --direct-expert-chunk-size 32 --svd-driver gesvd \
+  --task arc_easy,arc_challenge --eval-batch-size 16 \
+  --output-dir results/global_expert_alignment/olmoe_instruct_v2/gpa_direct_selective_batched \
+  --resume
+```

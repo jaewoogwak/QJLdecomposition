@@ -31,6 +31,8 @@ from rescode.qjl.activation_calibration import atomic_torch, get_execution_devic
 from rescode.qjl.activation_alignment import ALIGNMENT_MAX_ITERATIONS, ALIGNMENT_TOL
 from rescode.qjl.direct_gpa import (ALGORITHM as DIRECT_ALGORITHM, DirectGPASettings,
     factor_diagnostics, fit_direct_gpa, identity_objective)
+from rescode.qjl.direct_gpa_batched import (ALGORITHM as BATCHED_DIRECT_ALGORITHM,
+    BatchedGPAOptions, fit_direct_gpa_batched)
 from rescode.qjl.global_expert_alignment import (PROJECTIONS, apply_rotation,
     compressed_expert_output, expert_output, reconstruct_projection, rotation_macs,
     similarity_metrics, storage_bytes, weight_cosine, weighted_base)
@@ -46,6 +48,7 @@ WEIGHT = "gpaapprox_weight"
 SELECTIVE = "gpaapprox_weight_selective"
 SELECTIVE_FULL = "selective_full_gpa"
 DIRECT = "gpa_direct_selective"
+DIRECT_BATCHED_ROOT = "gpa_direct_selective_batched"
 GROUP_FIRST = (SELECTIVE, DIRECT)
 
 
@@ -78,6 +81,10 @@ def arguments(argv=None):
     p.add_argument("--direct-seed", type=int, default=42)
     p.add_argument("--direct-expert-chunk-size", type=int, default=4)
     p.add_argument("--direct-support-init", choices=("gradient",), default="gradient")
+    p.add_argument("--direct-backend", choices=("sequential", "batched"), default="sequential")
+    p.add_argument("--direct-memory-mode", choices=("auto", "resident", "staged"), default="auto")
+    p.add_argument("--direct-profile", choices=("minimal", "detailed"), default="minimal")
+    p.add_argument("--direct-line-search-mode", choices=("compact", "masked"), default="compact")
     p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     p.add_argument("--heatmap-layers", default="0")
     p.add_argument("--task", default="arc_easy,arc_challenge")
@@ -93,8 +100,10 @@ def arguments(argv=None):
     p.add_argument("--skip-eval", action="store_true")
     a = p.parse_args(argv)
     a.source_dir = a.source_dir.expanduser().resolve()
+    output_method = (DIRECT_BATCHED_ROOT if a.methods == DIRECT and a.direct_backend == "batched"
+                     else a.methods)
     a.output_dir = (a.output_dir.expanduser().resolve() if a.output_dir else
-                    a.source_dir / a.methods)
+                    a.source_dir / output_method)
     if a.output_dir == a.source_dir or a.source_dir in a.output_dir.parents and \
             a.output_dir.name in ("alignment", "checkpoints", "cache", "evaluation"):
         p.error("output directory must be separate from the source stages")
@@ -103,7 +112,7 @@ def arguments(argv=None):
         p.error("weight-aware output must be separate from legacy gpaapprox results")
     if a.methods in GROUP_FIRST:
         a.output_dir = a.output_dir.resolve()
-        allowed_root = a.source_dir / a.methods
+        allowed_root = a.source_dir / output_method
         if a.output_dir == a.source_dir or a.output_dir in a.source_dir.parents or (
                 a.source_dir in a.output_dir.parents and
                 a.output_dir != allowed_root and allowed_root not in a.output_dir.parents):
@@ -112,6 +121,11 @@ def arguments(argv=None):
         try:
             a.direct_settings = DirectGPASettings(**{
                 name: getattr(a, "direct_" + name) for name in DirectGPASettings.__dataclass_fields__})
+            a.direct_execution = BatchedGPAOptions(memory_mode=a.direct_memory_mode,
+                gpu_memory_fraction=a.gpu_memory_fraction, profile=a.direct_profile,
+                line_search_mode=a.direct_line_search_mode)
+            if a.direct_backend == "sequential" and a.direct_memory_mode == "resident":
+                p.error("--direct-memory-mode resident requires --direct-backend batched")
         except ValueError as error:
             p.error(str(error))
     try:
@@ -258,6 +272,9 @@ def _layer_config(a, cfg, layer, rotation_rank, source_stamp):
         result.update(method=DIRECT, algorithm=DIRECT_ALGORITHM, device=a.device,
             model_identity=cfg["model_identity"], projections=cfg["architecture"]["projection_shapes"],
             solver=asdict(a.direct_settings), factor_dtype="float32", anchor_policy="first-active-fixed")
+        if a.direct_backend == "batched":
+            result.update(backend="batched", algorithm=BATCHED_DIRECT_ALGORITHM,
+                          execution=asdict(a.direct_execution))
     return result
 
 
@@ -283,7 +300,11 @@ def _manifest(a, cfg):
     if a.methods in GROUP_FIRST:
         result["method"] = a.methods
     if a.methods == DIRECT:
-        result["algorithm"] = DIRECT_ALGORITHM
+        result["backend"] = a.direct_backend
+        result["algorithm"] = (BATCHED_DIRECT_ALGORITHM if a.direct_backend == "batched"
+                               else DIRECT_ALGORITHM)
+        if a.direct_backend == "batched":
+            result["execution"] = asdict(a.direct_execution)
     return result
 
 
@@ -510,14 +531,19 @@ def _direct_projection(a, layer, key, rank, original, active):
     width = min(rank, n)
     if width and active:
         m = original[0].shape[0]
-        chunk = min(len(active), a.direct_settings.expert_chunk_size)
+        batched = a.direct_backend == "batched"
+        chunk = 1 if batched else min(len(active), a.direct_settings.expert_chunk_size)
         sketch = min(n, width + 8)
         workspace = 4 * ((chunk + 11) * m * n + 10 * n * sketch + 10 * sketch**2)
         device = base_run.work_device(
             workspace, requested=a.device, stage=f"Direct GPA layer {layer} {key} rank {rank}")
         try:
-            fit = fit_direct_gpa(selected, width, device=device, settings=a.direct_settings,
-                                 svd_driver=a.svd_driver)
+            if batched:
+                fit = fit_direct_gpa_batched(selected, width, device=device, settings=a.direct_settings,
+                                             svd_driver=a.svd_driver, options=a.direct_execution)
+            else:
+                fit = fit_direct_gpa(selected, width, device=device, settings=a.direct_settings,
+                                     svd_driver=a.svd_driver)
         except torch.cuda.OutOfMemoryError as error:
             raise RuntimeError(f"Direct GPA ran out of CUDA memory at layer {layer}, {key}, rank {rank}. "
                                "Reduce --direct-expert-chunk-size.") from error
@@ -533,7 +559,12 @@ def _direct_projection(a, layer, key, rank, original, active):
                    "initialization_seconds": 0., "p_optimization_seconds": 0.,
                    "procrustes_seconds": 0., "alignment_seconds": 0.,
                    "accepted_p_updates": 0, "rejected_p_updates": 0, "rolled_back_p_updates": 0,
-                   "execution_device": "none", "peak_gpu_allocated_bytes": 0}
+                   "execution_device": "none", "peak_gpu_allocated_bytes": 0,
+                   "peak_gpu_reserved_bytes": 0, "backend": a.direct_backend,
+                   "memory_mode_used": "none", "batch_size_used": 0,
+                   "profile_mode": a.direct_profile, "transfer_seconds": 0., "qr_seconds": 0.,
+                   "line_search_seconds": 0., "procrustes_calls": 0, "qr_calls": 0,
+                   "svd_fallback_count": 0, "oom_retry_count": 0}
         history = [{"outer_iteration": 0, "objective": objective, "relative_improvement": 0.,
                     "elapsed_seconds": 0., "accepted": True}]
 
@@ -551,7 +582,10 @@ def _direct_projection(a, layer, key, rank, original, active):
             **factor_diagnostics(weight, factor, svd_driver=a.svd_driver))
         del weight, factor
     if device.type == "cuda":
-        profile["peak_gpu_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+        profile["peak_gpu_allocated_bytes"] = max(
+            profile["peak_gpu_allocated_bytes"], torch.cuda.max_memory_allocated(device))
+        profile["peak_gpu_reserved_bytes"] = max(
+            profile["peak_gpu_reserved_bytes"], torch.cuda.max_memory_reserved(device))
         torch.cuda.empty_cache()
     before = weight_cosine(original)
     after = weight_cosine(aligned) if any(factor is not None for factor in rotations) else before
@@ -560,6 +594,9 @@ def _direct_projection(a, layer, key, rank, original, active):
     active_center = sum(aligned[i] for i in active) / len(active) if active else None
     active_distances = [base_run._relative(active_center, aligned[i]) for i in active]
     profile.update(common, rotation_rank_capped=width,
+                   memory_mode_requested=a.direct_memory_mode,
+                   batch_size_requested=a.direct_settings.expert_chunk_size, svd_driver=a.svd_driver,
+                   active_expert_count=len(active),
                    total_expert_count=len(original), non_singleton_expert_count=len(active),
                    singleton_expert_count=len(original) - len(active),
                    actual_rotated_experts=sum(factor is not None for factor in rotations),
@@ -1681,7 +1718,13 @@ def _plot_weight_comparisons(a, cfg, comparison, out, plt):
 
 
 def _run(a, cfg):
-    base_run.check_manifest(a.output_dir / "manifest.json", _manifest(a, cfg), a.resume)
+    manifest_path = a.output_dir / "manifest.json"
+    manifest = _manifest(a, cfg)
+    if a.methods == DIRECT and a.direct_backend == "sequential" and manifest_path.is_file():
+        legacy = {key: value for key, value in manifest.items() if key != "backend"}
+        if json.loads(manifest_path.read_text()) == legacy:
+            manifest = legacy
+    base_run.check_manifest(manifest_path, manifest, a.resume)
     if a.mode == "report":
         report(a, cfg)
         return

@@ -21,6 +21,16 @@ FFN_FIELDS = ("base_ffn_relative_l2", "final_ffn_relative_l2")
 STORAGE_FIELDS = ("base_bytes", "residual_bytes", "rotation_bytes", "total_bytes",
                   "original_routed_bytes", "rotation_macs_all_expert_projections")
 PROFILE_FILE = "direct_optimization_summary.csv"
+BACKEND_PROFILE_FILE = "direct_backend_profile.csv"
+BACKEND_FIELDS = ("backend", "memory_mode_requested", "memory_mode_used", "layer",
+    "projection", "rotation_rank", "active_expert_count", "batch_size_requested",
+    "batch_size_used", "outer_iterations", "accepted_p_updates", "rejected_p_updates",
+    "rolled_back_p_updates", "procrustes_calls", "qr_calls", "svd_fallback_count",
+    "oom_retry_count", "initialization_seconds", "procrustes_seconds", "qr_seconds",
+    "p_optimization_seconds", "transfer_seconds", "alignment_seconds", "peak_gpu_allocated_bytes",
+    "peak_gpu_reserved_bytes", "objective_before", "objective_after", "gpu_stream_seconds",
+    "initialization_stream_seconds", "line_search_seconds", "profile_mode", "line_search_mode",
+    "procrustes_expert_solves", "svd_driver", "execution_device")
 HISTORY_FILE = "direct_optimization_history.csv"
 
 
@@ -429,7 +439,16 @@ def write_report(a, cfg, runs):
             comparison.append(row)
 
     comparison.extend(_historic_rows(a, cfg, references))
+    backend_rows = []
+    for row in profiles:
+        # Older sequential markers remain valid. Their unpublished profiling
+        # fields stay empty rather than being represented as measured zeros.
+        fallback = {"backend": "sequential", "memory_mode_used": "staged",
+                    "memory_mode_requested": "staged", "batch_size_used": 1,
+                    "active_expert_count": row.get("non_singleton_expert_count")}
+        backend_rows.append({key: row.get(key, fallback.get(key)) for key in BACKEND_FIELDS})
     for filename, rows in (("comparison_summary.csv", comparison), (PROFILE_FILE, profiles),
+        (BACKEND_PROFILE_FILE, backend_rows),
         (HISTORY_FILE, history), ("compression_summary_by_projection.csv", projections),
         ("cosine_retention_by_layer.csv", retentions), ("cosine_retention_summary.csv", summaries),
         ("rotation_metrics.csv", rotations)):

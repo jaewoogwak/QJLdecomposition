@@ -49,7 +49,8 @@ def _sym(matrix):
     return (matrix + matrix.T) * .5
 
 
-def _qf(matrix):
+def _qf(matrix, stats):
+    stats["qr_calls"] += 1
     return torch.linalg.qr(matrix, mode="reduced").Q
 
 
@@ -64,6 +65,7 @@ def support_gradient(z, p, delta, error):
 
 
 def _procrustes(z, center, p, identity, stats, driver):
+    stats["procrustes_calls"] += 1
     started = time.perf_counter()
     zp = z @ p
     u, _, vh = _svd(zp.T @ (center @ p), driver)
@@ -87,7 +89,7 @@ def _initial_support(z, center, rank, generator, stats, driver):
 
     width = min(max(2, d - 1), rank + 8)
     sample = torch.randn(d, width, generator=generator, device=z.device)
-    sketch = _qf(skew(sample))
+    sketch = _qf(skew(sample), stats)
     # The small range contains both directions of the leading skew pairs when
     # they fit. For odd r only r columns are retained.
     u, s, _ = _svd(skew(sketch), driver)
@@ -104,12 +106,12 @@ def _initial_support(z, center, rank, generator, stats, driver):
     # isolated from the identity component even in a wide ambient space.
     half = width // 2
     seeds = sample[:, :half]
-    search = _qf(torch.cat((seeds, symmetric_cross(seeds), sample[:, 2 * half:]), dim=1))
+    search = _qf(torch.cat((seeds, symmetric_cross(seeds), sample[:, 2 * half:]), dim=1), stats)
     _, vectors = torch.linalg.eigh(_sym(search.T @ symmetric_cross(search)))
     reflection = search @ vectors[:, :rank]
     if not strong:
         return reflection, "symmetric_ritz"
-    gradient = _qf(torch.cat((u[:, :strong], reflection), dim=1))[:, :rank].contiguous()
+    gradient = _qf(torch.cat((u[:, :strong], reflection), dim=1), stats)[:, :rank].contiguous()
     identity = torch.eye(rank, device=z.device)
     if (_procrustes(z, center, reflection, identity, stats, driver)[2]
             < _procrustes(z, center, gradient, identity, stats, driver)[2]):
@@ -136,7 +138,7 @@ def _expert_update(z, center, p, r, identity, settings, stats, driver):
             break
         step = settings.lr
         for _ in range(settings.line_search_steps):
-            trial_p = _qf(p - step * tangent)
+            trial_p = _qf(p - step * tangent, stats)
             # QR can change basis signs. Refit R in the new coordinates.
             trial_r, trial_aligned, trial_loss = _procrustes(
                 z, center, trial_p, identity, stats, driver)
@@ -199,6 +201,7 @@ def fit_direct_gpa(weights, rank, *, device, settings=DirectGPASettings(), svd_d
     generator = torch.Generator(device=device).manual_seed(settings.seed)
     stats = [{"initialization_seconds": 0., "p_optimization_seconds": 0.,
               "procrustes_seconds": 0., "accepted_p_updates": 0, "rejected_p_updates": 0,
+              "qr_calls": 0, "procrustes_calls": 0,
               "rolled_back_p_updates": 0, "initialization_fallback": "anchor",
               "initial_alignment_loss": loss / max(float(z.square().sum(dtype=torch.float64)), 1e-30)}
              for z, loss in zip(normalized, initial_losses)]
@@ -279,10 +282,17 @@ def fit_direct_gpa(weights, rank, *, device, settings=DirectGPASettings(), svd_d
                "initialization_seconds": initialization_seconds,
                "alignment_seconds": _elapsed(started, device),
                "execution_device": str(device),
+               "backend": "sequential", "memory_mode_requested": "staged",
+               "memory_mode_used": "staged", "active_expert_count": n,
+               "batch_size_requested": settings.expert_chunk_size, "batch_size_used": 1,
+               "profile_mode": "reference", "svd_driver": svd_driver,
+               "oom_retry_count": 0, "svd_fallback_count": 0,
+               "peak_gpu_reserved_bytes": torch.cuda.max_memory_reserved(device) if device.type == "cuda" else 0,
                "peak_gpu_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0}
     for field in ("accepted_p_updates", "rejected_p_updates", "rolled_back_p_updates",
-                  "p_optimization_seconds", "procrustes_seconds"):
+                  "p_optimization_seconds", "procrustes_seconds", "procrustes_calls", "qr_calls"):
         profile[field] = sum(row[field] for row in stats)
+    profile["procrustes_expert_solves"] = profile["procrustes_calls"]
     return DirectGPAResult(rotations, stats, profile, history)
 
 
