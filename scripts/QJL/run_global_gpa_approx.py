@@ -29,9 +29,13 @@ from rescode.qjl.global_expert_alignment import (PROJECTIONS, apply_rotation,
     similarity_metrics, storage_bytes, weighted_base)
 from rescode.qjl.gpa_approx import (approximate_rotation, deviation_basis,
                                      rotation_diagnostics)
+from rescode.qjl.gpa_approx_weight import (ALGORITHM as WEIGHT_ALGORITHM,
+    prepare_weight_rotation, weight_rotation_diagnostics)
 from rescode.qjl.model_adapter import model_spec_from_path, validate_model
 
 FORMAT = "global-gpaapprox-v1"
+LEGACY = "gpaapprox"
+WEIGHT = "gpaapprox_weight"
 
 
 def arguments(argv=None):
@@ -41,10 +45,10 @@ def arguments(argv=None):
     p.add_argument("--source-dir", type=Path, required=True,
                    help="Existing Global Full GPA experiment directory")
     p.add_argument("--output-dir", type=Path,
-                   help="Defaults to <source-dir>/gpaapprox; never writes to source stages")
+                   help="Defaults to <source-dir>/<method>")
     p.add_argument("--model-path", type=Path,
                    help="Defaults to the model recorded in the source manifest")
-    p.add_argument("--methods", default="gpaapprox")
+    p.add_argument("--methods", choices=(LEGACY, WEIGHT), default=LEGACY)
     p.add_argument("--layers", default="all")
     p.add_argument("--rotation-ranks", default="0,16,32,64,128,256,512")
     p.add_argument("--ranks", default="0,64,128,256", help="Residual SVD ranks")
@@ -67,12 +71,13 @@ def arguments(argv=None):
     a = p.parse_args(argv)
     a.source_dir = a.source_dir.expanduser().resolve()
     a.output_dir = (a.output_dir.expanduser().resolve() if a.output_dir else
-                    a.source_dir / "gpaapprox")
+                    a.source_dir / a.methods)
     if a.output_dir == a.source_dir or a.source_dir in a.output_dir.parents and \
             a.output_dir.name in ("alignment", "checkpoints", "cache", "evaluation"):
         p.error("output directory must be separate from the source stages")
-    if a.methods != "gpaapprox":
-        p.error("this extension supports --methods gpaapprox only")
+    legacy_root = a.source_dir / LEGACY
+    if a.methods == WEIGHT and (a.output_dir == legacy_root or legacy_root in a.output_dir.parents):
+        p.error("weight-aware output must be separate from legacy gpaapprox results")
     try:
         a.rotation_ranks = sorted({int(x) for x in a.rotation_ranks.split(",")})
         a.ranks = sorted({int(x) for x in a.ranks.split(",")})
@@ -88,8 +93,8 @@ def arguments(argv=None):
     return a
 
 
-def method_id(rotation_rank):
-    return f"gpaapprox_r{rotation_rank}"
+def method_id(rotation_rank, method=LEGACY):
+    return f"{method}_r{rotation_rank}"
 
 
 def _source(a):
@@ -153,10 +158,13 @@ def _source_grouping(a, cfg):
 
 
 def _layer_config(a, cfg, layer, rotation_rank, source_stamp):
-    return {"format": FORMAT, "source_digest": base_run.digest(cfg),
+    result = {"format": FORMAT, "source_digest": base_run.digest(cfg),
             "source_rotation": source_stamp, "layer": layer,
             "rotation_rank": rotation_rank,
             "svd_driver": a.svd_driver, "diagnostics_version": 3}
+    if a.methods == WEIGHT:
+        result.update(method=WEIGHT, algorithm=WEIGHT_ALGORITHM, diagnostics_version=1)
+    return result
 
 
 def _compression_config(a, cfg, layer, rotation_rank, source_stamp):
@@ -169,11 +177,12 @@ def _manifest(a, cfg):
             "source_digest": base_run.digest(cfg),
             "model_identity": cfg["model_identity"],
             "architecture": cfg["architecture"],
-            "algorithm": "svd(Q-I)-left-subspace-polar-v1"}
+            "algorithm": (WEIGHT_ALGORITHM if a.methods == WEIGHT else
+                          "svd(Q-I)-left-subspace-polar-v1")}
 
 
 def _variant_root(a, rotation_rank):
-    return a.output_dir / method_id(rotation_rank)
+    return a.output_dir / method_id(rotation_rank, a.methods)
 
 
 def _summarize_csv(paths, destination):
@@ -190,8 +199,136 @@ def _cached_alignment(a, cfg, layer, rotation_rank, stamp):
     return base_run.is_complete(marker, _layer_config(a, cfg, layer, rotation_rank, stamp))
 
 
+def _cached_q_spectrum(a, cfg, layer, stamp):
+    """Read the legacy spectrum only when its source and completion marker match."""
+    legacy = argparse.Namespace(**vars(a))
+    legacy.methods, legacy.output_dir = LEGACY, a.source_dir / LEGACY
+    path = legacy.output_dir / "q_minus_i_spectrum" / f"layer_{layer}.npz"
+    if not path.is_file() or not (legacy.output_dir / "manifest.json").is_file():
+        return {}
+    if json.loads((legacy.output_dir / "manifest.json").read_text()) != _manifest(legacy, cfg):
+        return {}
+    ranks = [int(p.name.removeprefix("gpaapprox_r"))
+             for p in legacy.output_dir.glob("gpaapprox_r[0-9]*") if p.name.removeprefix("gpaapprox_r").isdigit()]
+    for legacy.svd_driver in ("gesvd", "gesvdj"):
+        for rank in ranks:
+            marker = _variant_root(legacy, rank) / "alignment" / f"layer_{layer}.complete.json"
+            if (_cached_alignment(legacy, cfg, layer, rank, stamp)
+                    and str(path) in json.loads(marker.read_text())["files"]):
+                with np.load(path) as data:
+                    return {name: data[name] for name in data.files}
+    return {}
+
+
+def _fit_weight_projection(a, layer, key, device, original, rotations, pending,
+                           active, transforms, diagnostics, spectra, weight_spectra,
+                           cached_spectra):
+    n = original[0].shape[1]
+    prepared = []
+    for i, weight in enumerate(tqdm(original, desc=f"[W(Q-I) SVD] {key}", leave=False)):
+        cached = rotations[i]
+        q = None if cached is None else cached.squeeze(0).to(device=device, dtype=torch.float32)
+        name = f"{key}_{i}"
+        started = time.perf_counter()
+        if name in cached_spectra:
+            q_singular = torch.from_numpy(cached_spectra[name])
+            q_source = "legacy_cache"
+        elif q is None:
+            q_singular = torch.zeros(n)
+            q_source = "identity"
+        else:
+            delta = q.clone()
+            delta.diagonal().sub_(1)
+            kwargs = {"driver": a.svd_driver} if q.is_cuda else {}
+            q_singular = torch.linalg.svdvals(delta, **kwargs).cpu()
+            del delta
+            q_source = "computed"
+        q_seconds = time.perf_counter() - started if q_source == "computed" else 0.
+        spectra[name] = q_singular.numpy()
+        fit = prepare_weight_rotation(weight.to(device), q, min(max(pending), n),
+                                      svd_driver=a.svd_driver)
+        weight_spectra[name] = fit.singular.cpu().numpy()
+        weight_spectra[f"{name}_cumulative_energy"] = fit.cumulative.numpy()
+        cpu_factors = {}
+        for rank in pending:
+            started = time.perf_counter()
+            factors = fit.factors(min(rank, n))
+            base_run.synchronize(device)
+            factor_seconds = time.perf_counter() - started
+            metrics, _ = weight_rotation_diagnostics(fit, factors, q_singular)
+            cpu_factors[rank] = (None if factors is None else
+                                 {field: tensor.cpu() for field, tensor in factors.items()})
+            if i in active:
+                transforms[rank][key][i] = cpu_factors[rank]
+            metrics["factor_bytes_if_stored"] = metrics["rotation_storage_bytes"]
+            metrics["factor_macs_if_applied"] = metrics["rotation_macs_per_token"]
+            if i not in active:
+                metrics["rotation_storage_bytes"] = 0
+                metrics["rotation_macs_per_token"] = 0
+            metrics.update({"layer": layer, "method": method_id(rank, WEIGHT),
+                "rotation_rank_requested": rank, "projection": key, "expert": i,
+                "singleton": i not in active, "execution_device": str(device),
+                "zero_deviation": not bool(torch.count_nonzero(q_singular)),
+                "zero_weight_deviation": fit.energy_total == 0.,
+                "q_minus_i_spectrum_source": q_source,
+                "q_minus_i_svd_seconds": q_seconds,
+                "weight_deviation_svd_seconds": fit.svd_seconds,
+                "shared_setup_seconds": fit.setup_seconds,
+                "factorization_seconds": factor_seconds,
+                "approximation_seconds": factor_seconds})
+            diagnostics[rank].append(metrics)
+        prepared.append((fit.projected_weight.cpu(), cpu_factors))
+        del fit, q, factors
+    return prepared
+
+
+def _weight_aligned_projection(original, prepared, rank, device, rows):
+    aligned = []
+    for i, (weight, (a_max, factors)) in enumerate(zip(original, prepared)):
+        started = time.perf_counter()
+        factor = factors[rank]
+        if factor is None:
+            aligned.append(weight)
+        else:
+            p, r = (factor[key].to(device) for key in ("p", "r"))
+            a = a_max[:, :p.shape[1]].to(device)
+            aligned.append((weight.to(device) + (a @ r - a) @ p.T).cpu())
+        rows[i]["alignment_seconds"] = time.perf_counter() - started
+    return aligned
+
+
+def _cosine_retention_rows(a, matrix, active, method, rank, layer, key):
+    root = a.source_dir / "alignment_matrices"
+    paths = [root / source / f"layer_{layer}" / key / stage / "matrices.npz"
+             for source, stage in (("original", "before"), ("gpafull", "after"))]
+    if not all(path.is_file() for path in paths):
+        return []
+    with np.load(paths[0]) as none, np.load(paths[1]) as full:
+        arrays = (none["cosine"], matrix["cosine"], full["cosine"])
+    rows = []
+    for scope, indices in (("all", range(len(arrays[0]))), ("non_singleton", sorted(active))):
+        i, j = np.triu_indices(len(indices), k=1)
+        if not len(i):
+            continue
+        indices = np.asarray(indices)
+        low, approx, high = [float(x[indices[i], indices[j]].mean()) for x in arrays]
+        rows.append({"method": method, "rotation_rank": rank, "layer": layer,
+                     "projection": key, "scope": scope, "expert_pairs": len(i),
+                     "cosine_none": low, "cosine_approx": approx, "cosine_full": high,
+                     "full_gpa_cosine_improvement_retention":
+                         (approx - low) / (high - low) if abs(high - low) > 1e-12 else None})
+    return rows
+
+
+def _save_spectrum(path, spectra):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.stem + f".tmp{os.getpid()}.npz")
+    np.savez_compressed(tmp, **spectra)
+    os.replace(tmp, path)
+
+
 def align(a, model, cfg, groups):
-    """One Q-I SVD per expert/projection; create independent rank artifacts."""
+    """Fit a shared basis per expert/projection and write independent rank artifacts."""
     for layer in tqdm(a.layers, desc="[gpaapprox align]", unit="layer"):
         source, stamp = _source_rotation(a, cfg, layer)
         pending = [rank for rank in a.rotation_ranks
@@ -203,12 +340,27 @@ def align(a, model, cfg, groups):
                              for key in PROJECTIONS} for rank in pending}
         diagnostics = {rank: [] for rank in pending}
         aligned = {rank: {} for rank in pending}
-        spectra = {}
+        spectra, weight_spectra = {}, {}
+        weight_aware = a.methods == WEIGHT
+        cached_spectra = _cached_q_spectrum(a, cfg, layer, stamp) if weight_aware else {}
         for key in tqdm(PROJECTIONS, desc=f"[gpaapprox] layer {layer}", leave=False):
             original = base_run.read_weights(model, layer, key, cfg)
             n = original[0].shape[1]
             device = base_run.work_device(n * n * 24,
                 stage=f"approx layer {layer} {key}", requested=a.device)
+            if weight_aware:
+                prepared = _fit_weight_projection(
+                    a, layer, key, device, original, source[key], pending, active,
+                    transforms, diagnostics, spectra, weight_spectra, cached_spectra)
+                center = sum(original) / len(original)
+                for rank in pending:
+                    weights = _weight_aligned_projection(
+                        original, prepared, rank, device, diagnostics[rank][-len(original):])
+                    aligned[rank][key] = similarity_metrics(
+                        weights, reference_center=center, top_k=cfg["singular_top_k"])
+                    del weights
+                del original, prepared, center
+                continue
             cached_bases = []
             for i in tqdm(range(len(original)), desc=f"[Q-I SVD] {key}", leave=False):
                 cached = source[key][i]
@@ -251,7 +403,7 @@ def align(a, model, cfg, groups):
                     if i not in active:
                         metrics["rotation_storage_bytes"] = 0
                         metrics["rotation_macs_per_token"] = 0
-                    metrics.update({"layer": layer, "method": method_id(rank),
+                    metrics.update({"layer": layer, "method": method_id(rank, a.methods),
                         "rotation_rank_requested": rank, "projection": key,
                         "expert": i, "singleton": i not in active,
                         "zero_deviation": not bool(torch.count_nonzero(singular)),
@@ -268,13 +420,13 @@ def align(a, model, cfg, groups):
             if device.type == "cuda":
                 torch.cuda.empty_cache()
         spectrum_path = a.output_dir / "q_minus_i_spectrum" / f"layer_{layer}.npz"
-        spectrum_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = spectrum_path.with_name(spectrum_path.stem + f".tmp{os.getpid()}.npz")
-        np.savez_compressed(tmp, **spectra)
-        os.replace(tmp, spectrum_path)
+        _save_spectrum(spectrum_path, spectra)
+        if weight_aware:
+            weight_spectrum_path = a.output_dir / "weight_deviation_spectrum" / f"layer_{layer}.npz"
+            _save_spectrum(weight_spectrum_path, weight_spectra)
         for rank in pending:
             root = _variant_root(a, rank) / "alignment"
-            name = method_id(rank)
+            name = method_id(rank, a.methods)
             path = root / f"layer_{layer}.pt"
             payload = {"format": FORMAT, "method": name, "layer": layer,
                        "source_digest": base_run.digest(cfg),
@@ -284,7 +436,9 @@ def align(a, model, cfg, groups):
             metrics_path = root / f"layer_{layer}_rotation_metrics.csv"
             base_run.save_csv(metrics_path, diagnostics[rank])
             required = [path, metrics_path, spectrum_path]
-            alignment_rows = []
+            alignment_rows, retention_rows = [], []
+            if weight_aware:
+                required.append(weight_spectrum_path)
             for key, matrix in aligned[rank].items():
                 directory = root / f"layer_{layer}_{key}"
                 directory.mkdir(parents=True, exist_ok=True)
@@ -293,13 +447,18 @@ def align(a, model, cfg, groups):
                 np.savez_compressed(tmp, **matrix)
                 os.replace(tmp, npz)
                 required.append(npz)
+                if weight_aware:
+                    retention_rows.extend(_cosine_retention_rows(
+                        a, matrix, active, name, rank, layer, key))
                 for metric_name, values in matrix.items():
                     selected = (values[np.triu_indices(len(values), k=1)]
                                 if values.ndim == 2 else values)
                     alignment_rows.append({"method": name, "rotation_rank": rank,
                         "layer": layer, "projection": key, "stage": "after",
                         "metric": metric_name, "mean": float(np.mean(selected)),
-                        "std": float(np.std(selected))})
+                        "std": float(np.std(selected)),
+                        **({"fixed_center_reference": "original_expert_mean"}
+                           if weight_aware and metric_name == "distance_fixed_center" else {})})
                 distances = directory / "center_distances.csv"
                 base_run.save_csv(distances, [{"method": name, "rotation_rank": rank,
                     "layer": layer, "projection": key, "expert": i,
@@ -315,6 +474,10 @@ def align(a, model, cfg, groups):
             alignment_metrics_path = root / f"layer_{layer}_metrics.csv"
             base_run.save_csv(alignment_metrics_path, alignment_rows)
             required.append(alignment_metrics_path)
+            if retention_rows:
+                retention_path = root / f"layer_{layer}_cosine_retention.csv"
+                base_run.save_csv(retention_path, retention_rows)
+                required.append(retention_path)
             base_run.mark_complete(root / f"layer_{layer}.complete.json",
                 _layer_config(a, cfg, layer, rank, stamp), required)
         del source, transforms, diagnostics, aligned, spectra
@@ -366,7 +529,7 @@ def compress(a, model, cfg, groups):
     """Rebuild frequency-weighted bases and exact residual SVDs for each rank."""
     for rotation_rank in tqdm(a.rotation_ranks, desc="[gpaapprox compress]", unit="rotation rank"):
         root = _variant_root(a, rotation_rank)
-        method = method_id(rotation_rank)
+        method = method_id(rotation_rank, a.methods)
         for layer in tqdm(a.layers, desc=f"[compress] {method}", leave=False):
             _, stamp = _source_rotation(a, cfg, layer, load=False)
             if a.resume and _compression_complete(a, cfg, layer, rotation_rank, stamp):
@@ -375,7 +538,8 @@ def compress(a, model, cfg, groups):
                 raise FileNotFoundError(f"complete approximate alignment required: {method} layer {layer}")
             transform = torch.load(root / "alignment" / f"layer_{layer}.pt",
                                    map_location="cpu", weights_only=False)
-            if transform["source_rotation"] != stamp or transform["rotation_rank"] != rotation_rank:
+            if (transform["source_rotation"] != stamp or transform["rotation_rank"] != rotation_rank
+                    or transform.get("method") != method):
                 raise ValueError("approximate alignment fingerprint differs")
             info, cal, held = _load_calibration(a, cfg, layer)
             layer_groups = groups[str(layer)]
@@ -553,7 +717,7 @@ def _install_dense(model, a, cfg, rotation_rank, residual_rank):
     for layer in a.layers:
         _, stamp = _source_rotation(a, cfg, layer, load=False)
         if not _compression_complete(a, cfg, layer, rotation_rank, stamp):
-            raise FileNotFoundError(f"incomplete compression: {method_id(rotation_rank)} layer {layer}")
+            raise FileNotFoundError(f"incomplete compression: {method_id(rotation_rank, a.methods)} layer {layer}")
         state = torch.load(root / "compression" / f"layer_{layer}.pt",
                            map_location="cpu", weights_only=False)
         if (state["source_digest"] != base_run.digest(cfg) or
@@ -589,7 +753,7 @@ def _eval_signature(a, cfg, rotation_rank, residual_rank):
             raise FileNotFoundError(f"incomplete compression checkpoint: {marker}")
         checkpoint_markers.append(base_run.digest(json.loads(marker.read_text())))
     return {"format": FORMAT, "source_digest": base_run.digest(cfg),
-            "method": method_id(rotation_rank), "rotation_rank": rotation_rank,
+            "method": method_id(rotation_rank, a.methods), "rotation_rank": rotation_rank,
             "residual_rank": residual_rank, "layers": a.layers,
             "source_rotations": [_source_rotation(a, cfg, layer, load=False)[1]
                                  for layer in a.layers],
@@ -629,7 +793,7 @@ def evaluate(a, cfg):
                 seconds = time.perf_counter() - started
                 summary = report_eval_summary(result, a.task,
                     str(path.parent / "lm_eval.txt"),
-                    header=f"Global GPA approximation {method_id(rotation_rank)} residual r{residual_rank}")
+                    header=f"Global GPA approximation {method_id(rotation_rank, a.methods)} residual r{residual_rank}")
                 subset = [row for row in storage_rows if int(row["rank"]) == residual_rank
                           and int(row["layer"]) in a.layers]
                 if len(subset) != len(a.layers):
@@ -641,7 +805,7 @@ def evaluate(a, cfg):
                 storage["effective_bpw"] = storage["total_bytes"] * 16 / storage["original_routed_bytes"]
                 storage["compression_ratio"] = storage["original_routed_bytes"] / storage["total_bytes"]
                 payload = {"format": FORMAT, "request_signature": signature,
-                    "method": method_id(rotation_rank), "rotation_rank": rotation_rank,
+                    "method": method_id(rotation_rank, a.methods), "rotation_rank": rotation_rank,
                     "rank": residual_rank, "task_results": result,
                     "task_summary": summary, "storage": storage,
                     "evaluation_seconds": seconds, "dense_evaluation": True,
@@ -653,7 +817,7 @@ def evaluate(a, cfg):
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             summary = payload["task_summary"]
-            row = {"method": method_id(rotation_rank), "rotation_rank": rotation_rank,
+            row = {"method": method_id(rotation_rank, a.methods), "rotation_rank": rotation_rank,
                 "rank": residual_rank, "average_accuracy": summary["avg"],
                 "average_acc_norm": summary["avg_norm"],
                 "eval_limit": a.eval_limit, "eval_tasks": a.task,
@@ -721,7 +885,7 @@ def benchmark_forward(a, cfg):
         compact_seconds = timed(lambda: compressed_expert_output(
             small, expert, residual_rank, x))
         dense_seconds = timed(lambda: expert_output(dense, x))
-    payload = {"format": FORMAT, "method": method_id(rotation_rank),
+    payload = {"format": FORMAT, "method": method_id(rotation_rank, a.methods),
         "layer": layer, "expert": expert, "residual_rank": residual_rank,
         "tokens": len(x), "device": str(device), "repeats": a.benchmark_repeats,
         "factorized_seconds": compact_seconds, "dense_seconds": dense_seconds,
@@ -731,7 +895,7 @@ def benchmark_forward(a, cfg):
         "compressed_representation_bytes": storage_bytes(small, residual_rank)["total_bytes"],
         "dense_expert_bytes": sum(w.numel() * w.element_size() for w in dense.values())}
     out = (a.output_dir / "forward_benchmark" /
-           f"layer_{layer}_{method_id(rotation_rank)}_residual_{residual_rank}.json")
+           f"layer_{layer}_{method_id(rotation_rank, a.methods)}_residual_{residual_rank}.json")
     base_run.atomic_json(out, payload)
     return payload
 
@@ -741,17 +905,93 @@ def _mean(rows, field):
     return sum(values) / len(values) if values else None
 
 
+def _cosine_retention_summary(rows):
+    summary = []
+    for scope in ("all", "non_singleton"):
+        for key in (*PROJECTIONS, "all"):
+            subset = [row for row in rows if row["scope"] == scope and
+                      (key == "all" or row["projection"] == key)]
+            pairs = sum(int(row["expert_pairs"]) for row in subset)
+            if not pairs:
+                continue
+            values = {field: sum(float(row[field]) * int(row["expert_pairs"])
+                                 for row in subset) / pairs
+                      for field in ("cosine_none", "cosine_approx", "cosine_full")}
+            improvement = values["cosine_full"] - values["cosine_none"]
+            summary.append({"method": subset[0]["method"], "rotation_rank": subset[0]["rotation_rank"],
+                "scope": scope, "projection": key, "expert_pairs": pairs, **values,
+                "full_gpa_cosine_improvement_retention": (
+                    (values["cosine_approx"] - values["cosine_none"]) / improvement
+                    if abs(improvement) > 1e-12 else None)})
+    return summary
+
+
+def _legacy_comparison(a, cfg):
+    legacy = argparse.Namespace(**vars(a))
+    legacy.methods, legacy.output_dir = LEGACY, a.source_dir / LEGACY
+    manifest = legacy.output_dir / "manifest.json"
+    if not manifest.is_file() or json.loads(manifest.read_text()) != _manifest(legacy, cfg):
+        return []
+    stamps = {layer: _source_rotation(a, cfg, layer, load=False)[1] for layer in cfg["layers"]}
+    rows = []
+    for row in base_run.read_csv(legacy.output_dir / "comparison_summary.csv"):
+        if not row["method"].startswith("gpaapprox_r") or int(row["residual_rank"]) not in a.ranks:
+            continue
+        rank, residual = row["rotation_rank"], row["residual_rank"]
+        root = legacy.output_dir / row["method"]
+        evaluation = root / "evaluation" / f"rank_{residual}" / "eval_metrics.json"
+        if not evaluation.is_file():
+            continue
+        payload = json.loads(evaluation.read_text())
+        signature = payload["request_signature"]
+        layers = signature["layers"]
+        if (layers != cfg["layers"] or signature["source_digest"] != base_run.digest(cfg) or
+                signature["source_rotations"] != [stamps[layer] for layer in layers] or
+                signature["method"] != row["method"] or signature["rotation_rank"] != int(rank) or
+                signature["residual_rank"] != int(residual) or signature["tasks"] != a.task or
+                signature["eval_limit"] != 0):
+            continue
+        markers = [root / "compression" / f"layer_{layer}.complete.json" for layer in layers]
+        if not all(path.is_file() for path in markers):
+            continue
+        marker_data = [json.loads(path.read_text()) for path in markers]
+        if (signature["checkpoint_markers"] != [base_run.digest(data) for data in marker_data] or
+                not all(Path(name).is_file() and Path(name).stat().st_size == size
+                        for data in marker_data for name, size in data["files"].items())):
+            continue
+        # The legacy runner used the aligned mean as its fixed center.
+        row["legacy_distance_to_aligned_mean"] = row.pop("alignment_after_distance_fixed_center", None)
+        row["fixed_center_reference"] = "aligned_expert_mean (legacy)"
+        row.update(payload["storage"])
+        row["average_accuracy"] = payload["task_summary"]["avg"]
+        row["average_acc_norm"] = payload["task_summary"]["avg_norm"]
+        for task, acc, norm in payload["task_summary"]["tasks"]:
+            row[f"{task}_acc"], row[f"{task}_acc_norm"] = acc, norm
+        rows.append(row)
+    return rows
+
+
 def report(a, cfg):
     """Comparable source/approximate summaries, per-projection rows and plots."""
     rotation_rows, projection_rows, compression_projection_rows, comparison = [], [], [], []
+    retention_rows, retention_summary = [], []
+    weight_aware = a.methods == WEIGHT
     for rank in a.rotation_ranks:
         root = _variant_root(a, rank)
-        valid_layers = []
+        valid_layers, compressed_layers = [], []
         for layer in cfg["layers"]:
             _, stamp = _source_rotation(a, cfg, layer, load=False)
             if _cached_alignment(a, cfg, layer, rank, stamp):
                 valid_layers.append(layer)
+                if _compression_complete(a, cfg, layer, rank, stamp):
+                    compressed_layers.append(layer)
         valid = set(valid_layers)
+        compressed = set(compressed_layers)
+        retention = [row for layer in valid_layers for row in base_run.read_csv(
+            root / "alignment" / f"layer_{layer}_cosine_retention.csv")] if weight_aware else []
+        rank_retention = _cosine_retention_summary(retention)
+        retention_rows.extend(retention)
+        retention_summary.extend(rank_retention)
         rotations = [r for r in base_run.read_csv(root / "rotation_metrics.csv")
                      if int(r["layer"]) in valid]
         rotation_rows.extend(rotations)
@@ -759,7 +999,7 @@ def report(a, cfg):
             subset = [r for r in rotations if r["projection"] == key]
             if not subset:
                 continue
-            row = {"method": method_id(rank), "rotation_rank": rank,
+            row = {"method": method_id(rank, a.methods), "rotation_rank": rank,
                    "projection": key, "layers": len(valid_layers),
                    "experts": len(subset),
                    "nonzero_deviation_experts": sum(r.get("zero_deviation") != "True"
@@ -773,22 +1013,38 @@ def report(a, cfg):
                 denominator = ([r for r in subset if r.get("zero_deviation") != "True"]
                                if field == "deviation_energy_retention" else subset)
                 row[field] = _mean(denominator, field)
+            if weight_aware:
+                for field in ("q_minus_i_projected_energy_retention",
+                              "weight_deviation_energy_retention", "weight_deviation_stable_rank",
+                              "weight_deviation_relative_norm", "weight_deviation_truncated_svd_relative_error",
+                              "weight_deviation_approximation_relative_error", "p_orthogonality_error",
+                              "r_orthogonality_error", "weight_deviation_svd_seconds",
+                              "shared_setup_seconds", "factorization_seconds", "alignment_seconds"):
+                    selected = ([r for r in subset if r["zero_weight_deviation"] != "True"]
+                                if field == "weight_deviation_energy_retention" else subset)
+                    row[field] = _mean(selected, field)
             projection_rows.append(row)
         compression = [r for r in base_run.read_csv(root / "compression_summary.csv")
-                       if int(r["layer"]) in valid]
+                       if int(r["layer"]) in compressed]
         alignment_metrics = [r for r in base_run.read_csv(root / "alignment_summary.csv")
                              if int(r["layer"]) in valid]
         storage = [r for r in base_run.read_csv(root / "storage_summary.csv")
-                   if int(r["layer"]) in valid]
+                   if int(r["layer"]) in compressed]
         ffn = [r for r in base_run.read_csv(root / "expert_ffn_summary.csv")
-               if int(r["layer"]) in valid]
+               if int(r["layer"]) in compressed]
         evaluations = {int(r["rank"]): r for r in base_run.read_csv(root / "eval_summary.csv")}
         for residual_rank in a.ranks:
             subset = [r for r in compression if int(r["rank"]) == residual_rank]
             sizes = [r for r in storage if int(r["rank"]) == residual_rank]
             ffn_subset = [r for r in ffn if int(r["rank"]) == residual_rank]
-            row = {"method": method_id(rank), "rotation_rank": rank,
+            row = {"method": method_id(rank, a.methods), "rotation_rank": rank,
                    "residual_rank": residual_rank, "completed_layers": len(valid_layers)}
+            if weight_aware:
+                row["compressed_layers"] = len(compressed_layers)
+                row["fixed_center_reference"] = "original_expert_mean"
+                for item in rank_retention:
+                    row[f"{item['scope']}_{item['projection']}_full_gpa_cosine_improvement_retention"] = (
+                        item["full_gpa_cosine_improvement_retention"])
             for field in ("residual_norm_ratio", "energy_retention",
                           "final_weight_relative_l2_bf16", "final_calibration_l2_bf16",
                           "final_heldout_l2_bf16", "theoretical_weight_relative_l2_fp32"):
@@ -800,7 +1056,7 @@ def report(a, cfg):
             for key in PROJECTIONS:
                 projection_subset = [r for r in subset if r["projection"] == key]
                 if projection_subset:
-                    compression_projection_rows.append({"method": method_id(rank),
+                    compression_projection_rows.append({"method": method_id(rank, a.methods),
                         "rotation_rank": rank, "residual_rank": residual_rank,
                         "projection": key, "expert_rows": len(projection_subset),
                         **{field: _mean(projection_subset, field) for field in
@@ -826,7 +1082,7 @@ def report(a, cfg):
                 row["effective_bpw"] = row["total_bytes"] * 16 / row["original_routed_bytes"]
                 row["compression_ratio"] = row["original_routed_bytes"] / row["total_bytes"]
                 row["compression_seconds"] = sum(float(r["compression_seconds"]) for r in sizes)
-            if residual_rank in evaluations:
+            if residual_rank in evaluations and set(a.layers).issubset(compressed):
                 path = root / "evaluation" / f"rank_{residual_rank}" / "eval_metrics.json"
                 if path.is_file():
                     payload = json.loads(path.read_text())
@@ -837,25 +1093,37 @@ def report(a, cfg):
                         if a.eval_limit:
                             row["smoke_eval_limit"] = a.eval_limit
                             row["smoke_average_accuracy"] = observed.get("average_accuracy")
-                        else:
+                        elif not weight_aware or a.layers == cfg["layers"]:
                             row.update(observed)
             comparison.append(row)
     base_run.save_csv(a.output_dir / "rotation_metrics.csv", rotation_rows)
     base_run.save_csv(a.output_dir / "rotation_summary_by_projection.csv", projection_rows)
     base_run.save_csv(a.output_dir / "compression_summary_by_projection.csv",
                       compression_projection_rows)
+    if weight_aware:
+        base_run.save_csv(a.output_dir / "cosine_retention_by_layer.csv", retention_rows)
+        base_run.save_csv(a.output_dir / "cosine_retention_summary.csv", retention_summary)
+        comparison.extend(_legacy_comparison(a, cfg))
     source_rows = base_run.read_csv(a.source_dir / "summary.csv")
     for row in source_rows:
+        if weight_aware:
+            if row["method"] != "original" and int(row["rank"]) not in a.ranks:
+                continue
+            row["fixed_center_reference"] = "original_expert_mean"
         comparison.append({"method": row["method"], "rotation_rank": "dense" if
             row["method"] == "gpafull" else "", "residual_rank": row["rank"],
             "completed_layers": len(cfg["layers"]), **row})
     base_run.save_csv(a.output_dir / "comparison_summary.csv", comparison)
-    _plots(a, comparison, projection_rows)
+    _plots(a, comparison, projection_rows, cfg)
     header = ("| Method | Rotation rank | Residual rank | Layers | BPW | "
               "Held-out L2 | ARC-E | ARC-C |\n|---|---:|---:|---:|---:|---:|---:|---:|")
     lines = ["# Approximate Full GPA", "", "Source: `" + str(a.source_dir) + "`", "",
              "Dense BF16 reconstruction is used for downstream evaluation. "
              "Rotation storage and MACs describe factorized inference.", "", header]
+    if weight_aware:
+        lines[0] = "# Weight-aware Approximate Full GPA"
+        lines[6:6] = ["Fixed-center distances use the original expert-weight mean. "
+                      "Legacy approximate GPA distances to the aligned mean are labeled separately.", ""]
     for row in comparison:
         def fmt(field):
             value = row.get(field)
@@ -870,15 +1138,19 @@ def report(a, cfg):
     (a.output_dir / "SUMMARY.md").write_text("\n".join(lines) + "\n")
 
 
-def _plots(a, comparison, projection_rows):
+def _plots(a, comparison, projection_rows, cfg):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     out = a.output_dir / "plots"
     out.mkdir(parents=True, exist_ok=True)
-    for field, ylabel in (("deviation_energy_retention", "Q-I energy retained"),
-                           ("aligned_weight_relative_l2", "Aligned weight relative L2"),
-                           ("rotation_storage_bytes", "Rotation bytes per expert projection")):
+    metrics = [("deviation_energy_retention", "Q-I spectral energy retained"),
+               ("aligned_weight_relative_l2", "Aligned weight relative L2"),
+               ("rotation_storage_bytes", "Rotation bytes per expert projection")]
+    if a.methods == WEIGHT:
+        metrics += [("weight_deviation_energy_retention", "W(Q-I) spectral energy retained"),
+                    ("q_minus_i_projected_energy_retention", "Q-I energy in the weight-aware subspace")]
+    for field, ylabel in metrics:
         fig, ax = plt.subplots(figsize=(6, 4))
         for key in PROJECTIONS:
             rows = sorted((r for r in projection_rows if r["projection"] == key),
@@ -917,6 +1189,9 @@ def _plots(a, comparison, projection_rows):
         fig.savefig(out / f"q_minus_i_spectrum_{key}.png", dpi=300)
         fig.savefig(out / f"q_minus_i_spectrum_{key}.pdf")
         plt.close(fig)
+    if a.methods == WEIGHT:
+        _plot_weight_comparisons(a, cfg, comparison, out, plt)
+        return
     fig, ax = plt.subplots(figsize=(7, 5))
     for row in comparison:
         if row.get("effective_bpw") not in (None, "", "None") and \
@@ -930,6 +1205,66 @@ def _plots(a, comparison, projection_rows):
     fig.savefig(out / "accuracy_vs_bpw.png", dpi=300)
     fig.savefig(out / "accuracy_vs_bpw.pdf")
     plt.close(fig)
+
+
+def _plot_weight_comparisons(a, cfg, comparison, out, plt):
+    fig, axes = plt.subplots(2, len(PROJECTIONS), figsize=(13, 7))
+    for directory, label in (("q_minus_i_spectrum", "Q − I"),
+                             ("weight_deviation_spectrum", "W(Q − I)")):
+        spectra = {key: [] for key in PROJECTIONS}
+        for layer in cfg["layers"]:
+            _, stamp = _source_rotation(a, cfg, layer, load=False)
+            if not any(_cached_alignment(a, cfg, layer, rank, stamp) for rank in a.rotation_ranks):
+                continue
+            with np.load(a.output_dir / directory / f"layer_{layer}.npz") as data:
+                for name in data.files:
+                    key, expert = name.split("_", 1)
+                    if expert.isdigit() and np.any(data[name]):
+                        spectra[key].append(data[name].astype(np.float64))
+        for col, key in enumerate(PROJECTIONS):
+            if spectra[key]:
+                values = np.stack(spectra[key])
+                energy = np.cumsum(values ** 2, axis=1)
+                axes[0, col].plot(np.arange(1, values.shape[1] + 1), values.mean(0), label=label)
+                axes[1, col].plot(np.arange(1, values.shape[1] + 1),
+                                  (energy / energy[:, -1:]).mean(0), label=label)
+            axes[0, col].set(title=key, xlabel="Singular index", ylabel="Mean singular value")
+            axes[1, col].set(xlabel="Rank", ylabel="Cumulative energy", ylim=(0, 1.02))
+            if axes[0, col].lines:
+                axes[0, col].legend()
+    fig.tight_layout()
+    for ext in ("png", "pdf"):
+        fig.savefig(out / f"rotation_deviation_spectrum_comparison.{ext}", dpi=300)
+    plt.close(fig)
+
+    for residual in a.ranks:
+        fig, ax = plt.subplots(figsize=(7, 5))
+        rows = [row for row in comparison if str(row.get("residual_rank")) == str(residual)
+                and row.get("effective_bpw") not in (None, "")
+                and row.get("average_accuracy") not in (None, "")]
+        for prefix, label in ((LEGACY, "Approximate GPA"), (WEIGHT, "Weight-aware GPA")):
+            variants = sorted((row for row in rows if row["method"].startswith(prefix + "_r")),
+                              key=lambda row: int(row["rotation_rank"]))
+            if variants:
+                x = [float(row["effective_bpw"]) for row in variants]
+                y = [100 * float(row["average_accuracy"]) for row in variants]
+                ax.plot(x, y, "o-", label=label)
+                for point_x, point_y, row in zip(x, y, variants):
+                    ax.annotate(str(row["rotation_rank"]), (point_x, point_y), xytext=(4, 4),
+                                textcoords="offset points", fontsize=7)
+        for method, label in (("none", "None"), ("permutation", "Permutation"),
+                              ("gpa256", "GPA 256"), ("gpafull", "Full GPA")):
+            for row in rows:
+                if row["method"] == method:
+                    ax.scatter(float(row["effective_bpw"]), 100 * float(row["average_accuracy"]),
+                               marker="D", label=label)
+        ax.set(title=f"Residual rank {residual}", xlabel="Effective BPW", ylabel="ARC average accuracy (%)")
+        if rows:
+            ax.legend(fontsize=8)
+        fig.tight_layout()
+        for ext in ("png", "pdf"):
+            fig.savefig(out / f"accuracy_vs_bpw_residual_{residual}.{ext}", dpi=300)
+        plt.close(fig)
 
 
 def main(argv=None):
@@ -946,7 +1281,14 @@ def main(argv=None):
         return
     groups = _source_grouping(a, cfg) if a.mode in ("align", "compress", "sweep") else None
     model = None
-    if a.mode in ("align", "compress", "sweep"):
+    needs_model = a.mode in ("align", "compress", "sweep")
+    if needs_model and a.methods == WEIGHT and a.resume:
+        stages = {"align": (_cached_alignment,), "compress": (_compression_complete,),
+                  "sweep": (_cached_alignment, _compression_complete)}[a.mode]
+        stamps = {layer: _source_rotation(a, cfg, layer, load=False)[1] for layer in a.layers}
+        needs_model = any(not complete(a, cfg, layer, rank, stamps[layer])
+                          for complete in stages for layer in a.layers for rank in a.rotation_ranks)
+    if needs_model:
         model = base_run.load_staging_model(a.model_path)
         if json.loads(json.dumps(validate_model(model))) != cfg["architecture"]:
             raise ValueError("loaded model architecture differs from source")

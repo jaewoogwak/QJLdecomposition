@@ -117,7 +117,8 @@ def test_identity_and_invalid_shapes():
         deviation_basis(torch.randn(4, 5), 2)
 
 
-def test_qwen_projection_dimensions_come_from_source_architecture(tmp_path):
+@pytest.mark.parametrize("method", ["gpaapprox", "gpaapprox_weight"])
+def test_qwen_projection_dimensions_come_from_source_architecture(tmp_path, method):
     snapshot = tmp_path / "qwen"
     config = Qwen2MoeConfig(vocab_size=64, hidden_size=16, intermediate_size=24,
         num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4,
@@ -134,13 +135,16 @@ def test_qwen_projection_dimensions_come_from_source_architecture(tmp_path):
         "ranks": [2], "singular_top_k": 2}
     original_run.atomic_json(source / "manifest.json", cfg)
     a = approx_run.arguments(["--mode", "report", "--source-dir", str(source),
-        "--layers", "0", "--rotation-ranks", "0,4,12,16", "--ranks", "0,2"])
+        "--methods", method, "--layers", "0",
+        "--rotation-ranks", "0,4,12,16", "--ranks", "0,2"])
     assert approx_run._source(a) == cfg
+    assert a.output_dir == source / method
     assert spec["projection_shapes"]["gate"][1] == 16
     assert spec["projection_shapes"]["down"][1] == 12
 
 
-def test_extension_reuses_source_and_resumes_each_rotation_rank(tmp_path, monkeypatch):
+@pytest.mark.parametrize("method", ["gpaapprox", "gpaapprox_weight"])
+def test_extension_reuses_source_and_resumes_each_rotation_rank(tmp_path, monkeypatch, method):
     snapshot = tmp_path / "model"
     cfg_model = OlmoeConfig(vocab_size=64, hidden_size=16, intermediate_size=24,
         num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4,
@@ -156,7 +160,7 @@ def test_extension_reuses_source_and_resumes_each_rotation_rank(tmp_path, monkey
            "architecture": spec, "layers": [0], "methods": ["gpafull"],
            "ranks": [2], "singular_top_k": 2}
     original_run.atomic_json(source / "manifest.json", cfg)
-    groups = [[0, 1], [2, 3]]
+    groups = [[0, 1], [2, 3]] if method == "gpaapprox" else [[0, 1], [2], [3]]
     group_path = source / "groups.json"
     original_run.atomic_json(group_path, {"calibration_digest": original_run.digest(cfg),
                                           "layers": {"0": groups}})
@@ -186,22 +190,27 @@ def test_extension_reuses_source_and_resumes_each_rotation_rank(tmp_path, monkey
     original_run.mark_complete(cache / "layer_0.complete.json", cfg,
                                [info_path, cal_path, held_path])
     out = tmp_path / "approx"
+    def variant(rank):
+        return out / approx_run.method_id(rank, method)
+
     common = ["--source-dir", str(source), "--output-dir", str(out),
-              "--layers", "0", "--rotation-ranks", "0,4,16,24",
+              "--methods", method, "--layers", "0", "--rotation-ranks", "0,4,16,24",
               "--ranks", "0,2", "--device", "cpu",
               "--heatmap-layers", "none", "--resume"]
     approx_run.main(["--mode", "align", *common])
     assert (out / "q_minus_i_spectrum/layer_0.npz").is_file()
-    full = torch.load(out / "gpaapprox_r24/alignment/layer_0.pt",
+    full = torch.load(variant(24) / "alignment/layer_0.pt",
                       map_location="cpu", weights_only=False)
     for key in PROJECTIONS:
-        torch.testing.assert_close(apply_rotation(torch.eye(
-            spec["projection_shapes"][key][1]), full["rotations"][key][1]),
-            transform[key][1][0], atol=3e-5, rtol=3e-5)
-    zero = torch.load(out / "gpaapprox_r0/alignment/layer_0.pt",
+        dim = spec["projection_shapes"][key][1]
+        target = torch.eye(dim) if method == "gpaapprox" else (
+            getattr(model.model.layers[0].mlp.experts[1], f"{key}_proj").weight.float())
+        torch.testing.assert_close(apply_rotation(target, full["rotations"][key][1]),
+                                   target @ transform[key][1][0], atol=3e-5, rtol=3e-5)
+    zero = torch.load(variant(0) / "alignment/layer_0.pt",
                       map_location="cpu", weights_only=False)
     assert all(q is None for key in PROJECTIONS for q in zero["rotations"][key])
-    marker = out / "gpaapprox_r4/alignment/layer_0.complete.json"
+    marker = variant(4) / "alignment/layer_0.complete.json"
     old_time = marker.stat().st_mtime_ns
     approx_run.main(["--mode", "align", *common])
     assert marker.stat().st_mtime_ns == old_time
@@ -209,15 +218,21 @@ def test_extension_reuses_source_and_resumes_each_rotation_rank(tmp_path, monkey
     approx_run.main(["--mode", "align", *common])
     assert marker.stat().st_mtime_ns != old_time
     approx_run.main(["--mode", "compress", *common])
-    state = torch.load(out / "gpaapprox_r4/compression/layer_0.pt",
+    state = torch.load(variant(4) / "compression/layer_0.pt",
                        map_location="cpu", weights_only=False)
     assert isinstance(state["experts"][1]["gate"]["rotation"], dict)
     assert set(state["experts"][1]["gate"]["rotation"]) == {"p", "r"}
     assert state["experts"][0]["gate"]["rotation"] is None
+    if method == "gpaapprox_weight":
+        assert (out / "weight_deviation_spectrum/layer_0.npz").is_file()
+        assert state["experts"][2]["gate"]["rotation"] is None
+        assert state["experts"][2]["gate"]["singleton"]
+        assert storage_bytes(state, 2)["rotation_bytes"] == sum(
+            rotation_storage_bytes(state["experts"][1][key]["rotation"]) for key in PROJECTIONS)
     original = model.model.layers[0].mlp.experts
     gate_mean = (original[0].gate_proj.weight.float() +
                  original[1].gate_proj.weight.float() * 2) / 3
-    no_alignment = torch.load(out / "gpaapprox_r0/compression/layer_0.pt",
+    no_alignment = torch.load(variant(0) / "compression/layer_0.pt",
                               map_location="cpu", weights_only=False)
     torch.testing.assert_close(no_alignment["bases"]["gate"][0].float(),
                                gate_mean.to(torch.bfloat16).float())
@@ -247,8 +262,8 @@ def test_extension_reuses_source_and_resumes_each_rotation_rank(tmp_path, monkey
         "avg": .5, "avg_norm": .6,
         "tasks": [["arc_easy", .7, .8], ["arc_challenge", .3, .4]]})
     approx_run.evaluate(eval_args, cfg)
-    assert (out / "gpaapprox_r4/evaluation/rank_2/eval_metrics.json").is_file()
-    assert not (out / "gpaapprox_r4/evaluation/rank_0/eval_metrics.json").exists()
+    assert (variant(4) / "evaluation/rank_2/eval_metrics.json").is_file()
+    assert not (variant(4) / "evaluation/rank_0/eval_metrics.json").exists()
     old_stat = path.stat()
     os.utime(path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000))
     _, changed_stamp = approx_run._source_rotation(eval_args, cfg, 0, load=False)
