@@ -1204,3 +1204,66 @@ For a subset evaluation, keep the original `--ranks` list and add, for example,
 `--eval-ranks 256`; the compression cache fingerprint still checks the full list.
 Limited smoke tests (`--eval-limit` greater than zero) are recorded separately
 from full accuracy in `comparison_summary.csv`.
+
+### Direct rank-constrained selective GPA
+
+`--methods gpa_direct_selective` fits a rotation budget directly on the existing
+non-singleton expert set. Each Gate, Up, and Down projection has its own center,
+shared across the active experts in that layer. The sorted active set fixes its
+first expert at identity. The solver row-normalizes in FP32 using an epsilon of
+`1e-12` and uses that expert to seed the center.
+
+For support `P` with orthonormal columns and an orthogonal reduced rotation
+`R`, the solver applies `Z + ((Z @ P) @ (R - I)) @ P.T`. It seeds the support
+from a deterministic sketch of the skew cross-gradient. A symmetric Ritz
+search can find reflection directions when the skew sketch has insufficient
+rank. The reduced Procrustes step uses the full orthogonal group, including
+reflections. The support step applies the analytical Stiefel-projected gradient,
+QR retraction, and backtracking with a fresh reduced Procrustes solve for each
+candidate. The initial step size multiplies the unscaled gradient. Each outer
+iteration recomputes the common mean and accepts the result when the
+energy-normalized global objective is nonincreasing.
+
+Each rotation rank is optimized independently. Rank zero uses identity and skips
+the solver. The fixed-anchor constraint defines a different finite-rank feasible
+set from multiplying post-fit Full GPA rotations by the inverse of the anchor
+rotation. Products of two rotations with a rank-`r` deviation can have
+deviation rank up to `2r`. The ambient-rank test compares against a dense
+Procrustes reference whose anchor is fixed throughout.
+
+For a weight with shape `m × d`, support rank `r`, and sketch width `s`,
+support initialization costs approximately `O(m d s + d s²)` per expert.
+A reduced solve and an update trial each use
+`O(m d r + (m + d) r² + r³)` work, with the number of trials bounded by
+the inner-iteration and line-search limits. For an expert chunk of size `c`,
+working memory scales as `O(c m d + m d + (m + d) s + s²)` plus library SVD
+workspace. Normalized weights and inter-iteration factors are staged on CPU.
+A CUDA out-of-memory error identifies the layer, projection, and rank and
+suggests a smaller expert chunk.
+
+Compression applies the fitted FP32 factors to the original weights and
+uses the existing BF16 shared-base and residual checkpoints. ARC evaluation
+runs on dense BF16 reconstructed weights. `benchmark-forward` reports
+factorized and dense forward times separately.
+
+The default output directory is `<source-dir>/gpa_direct_selective`.
+It contains the scoped cosine and compression CSVs, optimization profile,
+objective history, rotation diagnostics, and comparison figures.
+Cosine retention reads the Selective Full GPA diagnostic matrices if present.
+Missing references or incomparable evaluation conditions appear as N/A.
+The solver and its resume fingerprints are independent of Full GPA caches.
+
+A short CUDA check on the local OLMoE cache runs a single layer without ARC
+evaluation:
+
+```bash
+.venv/bin/python scripts/QJL/run_global_gpa_approx.py \
+  --mode sweep --source-dir results/global_expert_alignment/olmoe_instruct_v2 \
+  --methods gpa_direct_selective --layers 0 --rotation-ranks 0,16 --ranks 128 \
+  --device cuda --direct-outer-iters 2 --direct-inner-iters 2 --skip-eval --resume \
+  --output-dir /tmp/qjl-direct-gpa-smoke
+```
+
+For a production sweep, use `--layers all --rotation-ranks 0,16,32,64,128,256,512`,
+the default solver settings, and `--task arc_easy,arc_challenge --eval-batch-size 16`.
+Use the default output directory or a fresh output path for those settings.

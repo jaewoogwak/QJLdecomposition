@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import asdict
 from itertools import combinations
 from pathlib import Path
 
@@ -22,14 +23,17 @@ import torch
 from tqdm import tqdm
 
 import run_global_expert_alignment as base_run
+from report_direct_gpa import write_report as write_direct_report
 from run_base_bundling import load_model
 from rescode.evaluation import evaluate_fewshot
 from rescode.merging.eval_summary import report_eval_summary
 from rescode.qjl.activation_calibration import atomic_torch, get_execution_device
 from rescode.qjl.activation_alignment import ALIGNMENT_MAX_ITERATIONS, ALIGNMENT_TOL
+from rescode.qjl.direct_gpa import (ALGORITHM as DIRECT_ALGORITHM, DirectGPASettings,
+    factor_diagnostics, fit_direct_gpa, identity_objective)
 from rescode.qjl.global_expert_alignment import (PROJECTIONS, apply_rotation,
     compressed_expert_output, expert_output, reconstruct_projection, rotation_macs,
-    similarity_metrics, storage_bytes, weighted_base)
+    similarity_metrics, storage_bytes, weight_cosine, weighted_base)
 from rescode.qjl.gpa_approx import (approximate_rotation, deviation_basis,
                                      rotation_diagnostics)
 from rescode.qjl.gpa_approx_weight import (ALGORITHM as WEIGHT_ALGORITHM,
@@ -41,6 +45,8 @@ LEGACY = "gpaapprox"
 WEIGHT = "gpaapprox_weight"
 SELECTIVE = "gpaapprox_weight_selective"
 SELECTIVE_FULL = "selective_full_gpa"
+DIRECT = "gpa_direct_selective"
+GROUP_FIRST = (SELECTIVE, DIRECT)
 
 
 def arguments(argv=None):
@@ -53,7 +59,7 @@ def arguments(argv=None):
                    help="Defaults to <source-dir>/<method>")
     p.add_argument("--model-path", type=Path,
                    help="Defaults to the model recorded in the source manifest")
-    p.add_argument("--methods", choices=(LEGACY, WEIGHT, SELECTIVE), default=LEGACY)
+    p.add_argument("--methods", choices=(LEGACY, WEIGHT, SELECTIVE, DIRECT), default=LEGACY)
     p.add_argument("--layers", default="all")
     p.add_argument("--rotation-ranks", default="0,16,32,64,128,256,512")
     p.add_argument("--ranks", default="0,64,128,256", help="Residual SVD ranks")
@@ -64,6 +70,14 @@ def arguments(argv=None):
                    default="gesvd", help="Selective Full GPA SVD driver")
     p.add_argument("--full-gpa-expert-chunk-size", type=int, choices=(1, 4, 8, 16, 64),
                    default=8, help="Selective Full GPA expert chunk size")
+    p.add_argument("--direct-outer-iters", type=int, default=20)
+    p.add_argument("--direct-inner-iters", type=int, default=5)
+    p.add_argument("--direct-tol", type=float, default=1e-5)
+    p.add_argument("--direct-lr", type=float, default=.1)
+    p.add_argument("--direct-line-search-steps", type=int, default=10)
+    p.add_argument("--direct-seed", type=int, default=42)
+    p.add_argument("--direct-expert-chunk-size", type=int, default=4)
+    p.add_argument("--direct-support-init", choices=("gradient",), default="gradient")
     p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     p.add_argument("--heatmap-layers", default="0")
     p.add_argument("--task", default="arc_easy,arc_challenge")
@@ -87,13 +101,19 @@ def arguments(argv=None):
     legacy_root = a.source_dir / LEGACY
     if a.methods == WEIGHT and (a.output_dir == legacy_root or legacy_root in a.output_dir.parents):
         p.error("weight-aware output must be separate from legacy gpaapprox results")
-    if a.methods == SELECTIVE:
+    if a.methods in GROUP_FIRST:
         a.output_dir = a.output_dir.resolve()
-        allowed_root = a.source_dir / SELECTIVE
+        allowed_root = a.source_dir / a.methods
         if a.output_dir == a.source_dir or a.output_dir in a.source_dir.parents or (
                 a.source_dir in a.output_dir.parents and
                 a.output_dir != allowed_root and allowed_root not in a.output_dir.parents):
-            p.error("selective output must use the selective directory or a path outside the source")
+            p.error("selective output must use its method directory or a path outside the source")
+    if a.methods == DIRECT:
+        try:
+            a.direct_settings = DirectGPASettings(**{
+                name: getattr(a, "direct_" + name) for name in DirectGPASettings.__dataclass_fields__})
+        except ValueError as error:
+            p.error(str(error))
     try:
         a.rotation_ranks = sorted({int(x) for x in a.rotation_ranks.split(",")})
         a.ranks = sorted({int(x) for x in a.ranks.split(",")})
@@ -118,7 +138,7 @@ def _source(a):
     if not path.is_file():
         raise FileNotFoundError(f"source manifest missing: {path}")
     cfg = json.loads(path.read_text())
-    if a.methods != SELECTIVE and "gpafull" not in cfg["methods"]:
+    if a.methods not in GROUP_FIRST and "gpafull" not in cfg["methods"]:
         raise ValueError("source experiment does not include gpafull")
     model_path = a.model_path.expanduser().resolve() if a.model_path else Path(cfg["model_path"])
     if str(model_path) != cfg["model_path"]:
@@ -140,7 +160,7 @@ def _source(a):
     if max(a.ranks) > min(min(shape) for shape in
                           cfg["architecture"]["projection_shapes"].values()):
         raise ValueError("residual rank exceeds a projection matrix dimension")
-    if a.methods == SELECTIVE:
+    if a.methods in GROUP_FIRST:
         a.layer_groups = _source_grouping(a, cfg)
         expected = list(range(cfg["architecture"]["num_experts"]))
         for layer in cfg["layers"]:
@@ -205,6 +225,10 @@ def _artifact_stamp(path):
 
 
 def _rotation_source(a, cfg, layer, *, load=True):
+    if a.methods == DIRECT:
+        groups = a.layer_groups[str(layer)]
+        return None, {"grouping_digest": base_run.digest(groups),
+                      "active_experts": _active_experts(groups)}
     if a.methods != SELECTIVE:
         return _source_rotation(a, cfg, layer, load=load)
     path = a.output_dir / SELECTIVE_FULL / f"layer_{layer}.pt"
@@ -230,13 +254,17 @@ def _layer_config(a, cfg, layer, rotation_rank, source_stamp):
         result.update(method=a.methods, algorithm=WEIGHT_ALGORITHM, diagnostics_version=1)
     if a.methods == SELECTIVE:
         result["device"] = a.device
+    if a.methods == DIRECT:
+        result.update(method=DIRECT, algorithm=DIRECT_ALGORITHM, device=a.device,
+            model_identity=cfg["model_identity"], projections=cfg["architecture"]["projection_shapes"],
+            solver=asdict(a.direct_settings), factor_dtype="float32", anchor_policy="first-active-fixed")
     return result
 
 
 def _compression_config(a, cfg, layer, rotation_rank, source_stamp):
     result = {**_layer_config(a, cfg, layer, rotation_rank, source_stamp),
               "residual_ranks": a.ranks}
-    if a.methods == SELECTIVE:
+    if a.methods in GROUP_FIRST:
         path = _variant_root(a, rotation_rank) / "alignment" / f"layer_{layer}.pt"
         cache = a.source_dir / "cache" / "global_calibration"
         result.update(approximation=_artifact_stamp(path), calibration=[
@@ -252,8 +280,10 @@ def _manifest(a, cfg):
             "architecture": cfg["architecture"],
             "algorithm": (WEIGHT_ALGORITHM if a.methods in (WEIGHT, SELECTIVE) else
                           "svd(Q-I)-left-subspace-polar-v1")}
-    if a.methods == SELECTIVE:
-        result["method"] = SELECTIVE
+    if a.methods in GROUP_FIRST:
+        result["method"] = a.methods
+    if a.methods == DIRECT:
+        result["algorithm"] = DIRECT_ALGORITHM
     return result
 
 
@@ -471,8 +501,115 @@ def _fit_selective_full_gpa(a, model, cfg, layer):
     base_run.mark_complete(marker, config, [path, meta_path, *required])
 
 
+@torch.no_grad()
+def _direct_projection(a, layer, key, rank, original, active):
+    rotations = [None] * len(original)
+    rows = [{} for _ in original]
+    selected = [original[i] for i in active]
+    n = original[0].shape[1]
+    width = min(rank, n)
+    if width and active:
+        m = original[0].shape[0]
+        chunk = min(len(active), a.direct_settings.expert_chunk_size)
+        sketch = min(n, width + 8)
+        workspace = 4 * ((chunk + 11) * m * n + 10 * n * sketch + 10 * sketch**2)
+        device = base_run.work_device(
+            workspace, requested=a.device, stage=f"Direct GPA layer {layer} {key} rank {rank}")
+        try:
+            fit = fit_direct_gpa(selected, width, device=device, settings=a.direct_settings,
+                                 svd_driver=a.svd_driver)
+        except torch.cuda.OutOfMemoryError as error:
+            raise RuntimeError(f"Direct GPA ran out of CUDA memory at layer {layer}, {key}, rank {rank}. "
+                               "Reduce --direct-expert-chunk-size.") from error
+        for index, factor, row in zip(active, fit.rotations, fit.experts, strict=True):
+            rotations[index], rows[index] = factor, row
+        profile, history = fit.profile, fit.history
+    else:
+        device = torch.device("cpu")
+        objective = identity_objective(selected)
+        profile = {"objective_before": objective, "objective_after": objective,
+                   "outer_iterations": 0, "converged": True,
+                   "stop_reason": "rank_zero" if active else "no_active_experts",
+                   "initialization_seconds": 0., "p_optimization_seconds": 0.,
+                   "procrustes_seconds": 0., "alignment_seconds": 0.,
+                   "accepted_p_updates": 0, "rejected_p_updates": 0, "rolled_back_p_updates": 0,
+                   "execution_device": "none", "peak_gpu_allocated_bytes": 0}
+        history = [{"outer_iteration": 0, "objective": objective, "relative_improvement": 0.,
+                    "elapsed_seconds": 0., "accepted": True}]
+
+    aligned = list(original)
+    active_set = set(active)
+    common = {"method": method_id(rank, DIRECT), "rotation_rank": rank, "layer": layer,
+              "projection": key}
+    for i, (weight, factor) in enumerate(zip(original, rotations, strict=True)):
+        if factor is not None:
+            weight = weight.to(device)
+            factor = {name: value.to(device) for name, value in factor.items()}
+            aligned[i] = apply_rotation(weight, factor).cpu()
+        rows[i].update(common, expert=i, singleton=i not in active_set,
+            anchor=bool(active and i == active[0]), rotation_rank_requested=rank,
+            **factor_diagnostics(weight, factor, svd_driver=a.svd_driver))
+        del weight, factor
+    if device.type == "cuda":
+        profile["peak_gpu_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+        torch.cuda.empty_cache()
+    before = weight_cosine(original)
+    after = weight_cosine(aligned) if any(factor is not None for factor in rotations) else before
+    center = sum(aligned) / len(aligned)
+    distances = [base_run._relative(center, weight) for weight in aligned]
+    active_center = sum(aligned[i] for i in active) / len(active) if active else None
+    active_distances = [base_run._relative(active_center, aligned[i]) for i in active]
+    profile.update(common, rotation_rank_capped=width,
+                   total_expert_count=len(original), non_singleton_expert_count=len(active),
+                   singleton_expert_count=len(original) - len(active),
+                   actual_rotated_experts=sum(factor is not None for factor in rotations),
+                   mean_normalized_distance_own_center=float(np.mean(distances)),
+                   non_singleton_mean_normalized_distance_own_center=(
+                       float(np.mean(active_distances)) if active_distances else None))
+    return rotations, rows, profile, [{**common, **row} for row in history], before, after
+
+
+def _align_direct(a, model, cfg):
+    for layer in tqdm(a.layers, desc="[Direct GPA]", unit="layer"):
+        _, stamp = _rotation_source(a, cfg, layer, load=False)
+        for rank in a.rotation_ranks:
+            if a.resume and _cached_alignment(a, cfg, layer, rank, stamp):
+                continue
+            root = _variant_root(a, rank) / "alignment"
+            path = root / f"layer_{layer}.pt"
+            marker = path.with_suffix(".complete.json")
+            marker.unlink(missing_ok=True)
+            rotations, diagnostics, profiles, history, artifacts = {}, [], [], [], []
+            for key in PROJECTIONS:
+                original = base_run.read_weights(model, layer, key, cfg)
+                factors, rows, profile, trace, before, after = _direct_projection(
+                    a, layer, key, rank, original, stamp["active_experts"])
+                rotations[key] = factors
+                diagnostics.extend(rows)
+                profiles.append(profile)
+                history.extend(trace)
+                matrix = root / f"layer_{layer}_{key}" / "matrices.npz"
+                _save_spectrum(matrix, {"cosine_none": before, "cosine": after})
+                artifacts.append(matrix)
+                del original
+            config = _layer_config(a, cfg, layer, rank, stamp)
+            atomic_torch(path, {"format": FORMAT, "method": method_id(rank, DIRECT),
+                "layer": layer, "source_rotation": stamp, "rotation_rank": rank,
+                "source_digest": base_run.digest(cfg), "config_digest": base_run.digest(config),
+                "rotations": rotations})
+            for name, rows in (("rotation_metrics", diagnostics), ("optimization_summary", profiles),
+                               ("optimization_history", history)):
+                artifact = root / f"layer_{layer}_{name}.csv"
+                base_run.save_csv(artifact, rows)
+                artifacts.append(artifact)
+            base_run.mark_complete(marker, config, [path, *artifacts])
+
+
 def align(a, model, cfg, groups):
     """Fit a shared basis per expert/projection and write independent rank artifacts."""
+    if a.methods == DIRECT:
+        _align_direct(a, model, cfg)
+        return
     selective = a.methods == SELECTIVE
     weight_aware = a.methods in (WEIGHT, SELECTIVE)
     for layer in tqdm(a.layers, desc="[gpaapprox align]", unit="layer"):
@@ -703,7 +840,7 @@ def align(a, model, cfg, groups):
 
 def _compression_complete(a, cfg, layer, rotation_rank, stamp):
     root = _variant_root(a, rotation_rank) / "compression"
-    if a.methods == SELECTIVE and not _cached_alignment(a, cfg, layer, rotation_rank, stamp):
+    if a.methods in GROUP_FIRST and not _cached_alignment(a, cfg, layer, rotation_rank, stamp):
         return False
     return stamp is not None and base_run.is_complete(root / f"layer_{layer}.complete.json",
         _compression_config(a, cfg, layer, rotation_rank, stamp))
@@ -748,13 +885,16 @@ def compress(a, model, cfg, groups):
             if not _cached_alignment(a, cfg, layer, rotation_rank, stamp):
                 raise FileNotFoundError(f"complete approximate alignment required: {method} layer {layer}")
             marker = root / "compression" / f"layer_{layer}.complete.json"
-            if a.methods == SELECTIVE:
+            if a.methods in GROUP_FIRST:
                 marker.unlink(missing_ok=True)
             transform = torch.load(root / "alignment" / f"layer_{layer}.pt",
                                    map_location="cpu", weights_only=False)
             if (transform["source_rotation"] != stamp or transform["rotation_rank"] != rotation_rank
                     or transform.get("method") != method):
                 raise ValueError("approximate alignment fingerprint differs")
+            if a.methods == DIRECT and transform.get("config_digest") != base_run.digest(
+                    _layer_config(a, cfg, layer, rotation_rank, stamp)):
+                raise ValueError("Direct GPA alignment configuration differs")
             info, cal, held = _load_calibration(a, cfg, layer)
             layer_groups = groups[str(layer)]
             device = base_run.work_device(512 * 1024**2,
@@ -915,7 +1055,8 @@ def compress(a, model, cfg, groups):
                                       ("storage.csv", storage_rows)):
                 target = layer_dir / filename
                 base_run.save_csv(target, records)
-                paths.append(target)
+                if a.methods != DIRECT or records:
+                    paths.append(target)
             base_run.mark_complete(marker, _compression_config(a, cfg, layer, rotation_rank, stamp), paths)
             del state, transform, info, cal, held, spectrum
             gc.collect()
@@ -965,7 +1106,7 @@ def _eval_signature(a, cfg, rotation_rank, residual_rank):
         if not _compression_complete(a, cfg, layer, rotation_rank, stamp):
             raise FileNotFoundError(f"incomplete compression checkpoint: {marker}")
         provenance = json.loads(marker.read_text())
-        if a.methods == SELECTIVE:
+        if a.methods in GROUP_FIRST:
             provenance["checkpoint"] = _artifact_stamp(marker.with_name(f"layer_{layer}.pt"))
         checkpoint_markers.append(base_run.digest(provenance))
         source_rotations.append(stamp)
@@ -1189,6 +1330,27 @@ def _legacy_comparison(a, cfg):
 
 def report(a, cfg):
     """Comparable source/approximate summaries, per-projection rows and plots."""
+    if a.methods == DIRECT:
+        runs = []
+        for rank in a.rotation_ranks:
+            root = _variant_root(a, rank)
+            valid, compressed, evaluations = [], [], {}
+            for layer in a.layers:
+                _, stamp = _rotation_source(a, cfg, layer, load=False)
+                if _cached_alignment(a, cfg, layer, rank, stamp):
+                    valid.append(layer)
+                    if _compression_complete(a, cfg, layer, rank, stamp):
+                        compressed.append(layer)
+            if compressed == a.layers:
+                for residual in a.ranks:
+                    path = root / "evaluation" / f"rank_{residual}" / "eval_metrics.json"
+                    if path.is_file():
+                        payload = json.loads(path.read_text())
+                        if payload.get("request_signature") == _eval_signature(a, cfg, rank, residual):
+                            evaluations[residual] = payload
+            runs.append((method_id(rank, DIRECT), rank, root, valid, compressed, evaluations))
+        write_direct_report(a, cfg, runs)
+        return
     rotation_rows, projection_rows, compression_projection_rows, comparison = [], [], [], []
     retention_rows, retention_summary, profile_summary = [], [], []
     selective = a.methods == SELECTIVE
@@ -1528,10 +1690,10 @@ def _run(a, cfg):
         return
     groups = None
     if a.mode in ("align", "compress", "sweep"):
-        groups = a.layer_groups if a.methods == SELECTIVE else _source_grouping(a, cfg)
+        groups = a.layer_groups if a.methods in GROUP_FIRST else _source_grouping(a, cfg)
     model = None
     needs_model = a.mode in ("align", "compress", "sweep")
-    if needs_model and a.methods in (WEIGHT, SELECTIVE) and a.resume:
+    if needs_model and a.methods in (WEIGHT, *GROUP_FIRST) and a.resume:
         stages = {"align": (_cached_alignment,), "compress": (_compression_complete,),
                   "sweep": (_cached_alignment, _compression_complete)}[a.mode]
         stamps = {layer: _rotation_source(a, cfg, layer, load=False)[1] for layer in a.layers}
@@ -1561,7 +1723,7 @@ def main(argv=None):
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     cfg = _source(a)
     a.output_dir.mkdir(parents=True, exist_ok=True)
-    if a.methods == SELECTIVE:
+    if a.methods in GROUP_FIRST:
         with (a.output_dir / ".experiment.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _run(a, cfg)

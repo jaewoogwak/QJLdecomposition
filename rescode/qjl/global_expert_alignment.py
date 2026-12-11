@@ -234,13 +234,23 @@ def _chunked_pairwise_dot(tensors, chunk=65536):
     return result
 
 
+def _cosine_from_dot(dot, norms):
+    return (dot / (norms[:, None] * norms[None, :]).clamp_min(1e-30)).numpy()
+
+
+def weight_cosine(weights):
+    """Pairwise flattened weight cosine using the alignment diagnostic's dot products."""
+    dot = _chunked_pairwise_dot(weights)
+    return _cosine_from_dot(dot, dot.diag().clamp_min(0).sqrt())
+
+
 def similarity_metrics(weights, reference_center=None, top_k=16, *, exact_svd=False):
     """Rows are CKA samples; top-k subspace overlap uses |UᵀU|²/k."""
     x = [w.float().cpu() for w in weights]
     n = len(x)
     dot = _chunked_pairwise_dot(x)
     norms = dot.diag().clamp_min(0).sqrt()
-    cosine = (dot / (norms[:, None] * norms[None, :]).clamp_min(1e-30)).numpy()
+    cosine = _cosine_from_dot(dot, norms)
     distance = (norms.square()[:, None] + norms.square()[None, :] - 2 * dot).clamp_min(0).sqrt().numpy()
     normalized = distance / ((norms[:, None] + norms[None, :]).numpy() / 2).clip(min=1e-30)
     np.fill_diagonal(distance, 0)

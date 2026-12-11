@@ -117,7 +117,7 @@ def test_identity_and_invalid_shapes():
         deviation_basis(torch.randn(4, 5), 2)
 
 
-@pytest.mark.parametrize("method", ["gpaapprox", "gpaapprox_weight"])
+@pytest.mark.parametrize("method", ["gpaapprox", "gpaapprox_weight", "gpa_direct_selective"])
 def test_qwen_projection_dimensions_come_from_source_architecture(tmp_path, method):
     snapshot = tmp_path / "qwen"
     config = Qwen2MoeConfig(vocab_size=64, hidden_size=16, intermediate_size=24,
@@ -125,15 +125,22 @@ def test_qwen_projection_dimensions_come_from_source_architecture(tmp_path, meth
         num_experts=4, num_experts_per_tok=2, moe_intermediate_size=12,
         shared_expert_intermediate_size=20, max_position_embeddings=64,
         use_cache=False)
-    Qwen2MoeForCausalLM(config).eval().save_pretrained(snapshot, safe_serialization=True)
+    model = Qwen2MoeForCausalLM(config).eval()
+    model.save_pretrained(snapshot, safe_serialization=True)
     spec = model_spec_from_path(snapshot)
     source = tmp_path / "source"
     source.mkdir()
     cfg = {"format": original_run.FORMAT, "model_path": str(snapshot),
         "model_identity": original_run._model_identity(snapshot),
-        "architecture": spec, "layers": [0], "methods": ["gpafull"],
+           "architecture": spec, "layers": [0],
+           "methods": ["none"] if method == approx_run.DIRECT else ["gpafull"],
         "ranks": [2], "singular_top_k": 2}
     original_run.atomic_json(source / "manifest.json", cfg)
+    if method == approx_run.DIRECT:
+        path = source / "groups.json"
+        original_run.atomic_json(path, {"calibration_digest": original_run.digest(cfg),
+                                        "layers": {"0": [[0, 2], [1], [3]]}})
+        original_run.mark_complete(source / "groups.complete.json", cfg, [path])
     a = approx_run.arguments(["--mode", "report", "--source-dir", str(source),
         "--methods", method, "--layers", "0",
         "--rotation-ranks", "0,4,12,16", "--ranks", "0,2"])
@@ -141,6 +148,14 @@ def test_qwen_projection_dimensions_come_from_source_architecture(tmp_path, meth
     assert a.output_dir == source / method
     assert spec["projection_shapes"]["gate"][1] == 16
     assert spec["projection_shapes"]["down"][1] == 12
+    if method == approx_run.DIRECT:
+        a.rotation_ranks, a.device = [4], "cpu"
+        a.direct_settings = approx_run.DirectGPASettings(outer_iters=2, inner_iters=2)
+        approx_run.align(a, model, cfg, a.layer_groups)
+        path = approx_run._variant_root(a, 4) / "alignment/layer_0.pt"
+        rotations = torch.load(path, weights_only=False)["rotations"]
+        assert rotations["gate"][2]["p"].shape == (16, 4)
+        assert rotations["down"][2]["p"].shape == (12, 4)
 
 
 @pytest.mark.parametrize("method", ["gpaapprox", "gpaapprox_weight"])
@@ -469,3 +484,153 @@ def test_selective_full_gpa_sweep_without_all_expert_cache(tmp_path, monkeypatch
     a.layer_groups["0"] = [[3, 1, 4, 2], [0]]
     assert approx_run._rotation_source(a, cfg, 0, load=False)[1] is None
     assert approx_run._rotation_source(a, cfg, 1, load=False)[1] == other_stamp
+
+
+def test_direct_sweep_modes_and_resume_without_full_gpa(tmp_path, monkeypatch):
+    torch.manual_seed(113)
+    snapshot = tmp_path / "model"
+    model = OlmoeForCausalLM(OlmoeConfig(vocab_size=32, hidden_size=16, intermediate_size=12,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4,
+        num_experts=5, num_experts_per_tok=2, max_position_embeddings=32,
+        use_cache=False)).eval().to(torch.bfloat16)
+    model.save_pretrained(snapshot, safe_serialization=True)
+    spec = model_spec_from_path(snapshot)
+    source = tmp_path / "source"
+    cfg = {"format": original_run.FORMAT, "model_path": str(snapshot),
+           "model_identity": original_run._model_identity(snapshot), "architecture": spec,
+           "layers": [0, 1], "methods": ["none"], "ranks": [2], "singular_top_k": 2}
+    original_run.atomic_json(source / "manifest.json", cfg)
+    groups = {"0": [[3, 1], [0], [4, 2]], "1": [[i] for i in range(5)]}
+    groups_path = source / "groups.json"
+    original_run.atomic_json(groups_path, {"calibration_digest": original_run.digest(cfg), "layers": groups})
+    original_run.mark_complete(source / "groups.complete.json", cfg, [groups_path])
+    grouping_content = groups_path.read_bytes()
+    cov = {"experts": {i: {key: {"covariance": torch.eye(shape[1])}
+        for key, shape in spec["projection_shapes"].items()} for i in range(5)}}
+    cache = source / "cache/global_calibration"
+    for layer in (0, 1):
+        info = cache / f"layer_{layer}.pt"
+        cal = cache / f"covariance/calibration_layer_{layer}.pt"
+        held = cache / f"covariance/heldout_layer_{layer}.pt"
+        original_run.atomic_torch(info, {"frequency": torch.arange(1, 6),
+            "samples": {"calibration": torch.randn(3, 16), "heldout": torch.randn(2, 16)}})
+        original_run.atomic_torch(cal, cov)
+        original_run.atomic_torch(held, cov)
+        original_run.mark_complete(info.with_suffix(".complete.json"), cfg, [info, cal, held])
+    monkeypatch.setattr(original_run, "work_device", lambda *args, **kwargs: torch.device("cpu"))
+    monkeypatch.setattr(original_run, "_gpa_fit", lambda *_: pytest.fail("Full GPA was run"))
+    monkeypatch.setattr(approx_run, "_source_rotation", lambda *args, **kwargs: pytest.fail("Full Q was read"))
+    monkeypatch.setattr(approx_run, "load_model", lambda *_: (deepcopy(model), object()))
+    fit = approx_run.fit_direct_gpa
+    fits, evaluations = [], []
+    active = [1, 2, 3, 4]
+
+    def instrumented_fit(weights, rank, **kwargs):
+        layer, key = 0, PROJECTIONS[len(fits)]
+        expected = original_run.read_weights(model, layer, key, cfg)
+        assert len(weights) == len(active) and rank == 2
+        for w, i in zip(weights, active, strict=True):
+            torch.testing.assert_close(w, expected[i], atol=0, rtol=0)
+        fits.append((layer, key))
+        return fit(weights, rank, **kwargs)
+
+    def evaluate(model, *args, **kwargs):
+        assert isinstance(model.model.layers[0].mlp.experts[1], original_run.DenseExpert)
+        evaluations.append(kwargs["output_path"])
+        return {"ok": True}
+
+    monkeypatch.setattr(approx_run, "fit_direct_gpa", instrumented_fit)
+    monkeypatch.setattr(approx_run, "evaluate_fewshot", evaluate)
+    monkeypatch.setattr(approx_run, "report_eval_summary", lambda *args, **kwargs: {
+        "avg": .5, "avg_norm": .6, "tasks": [["arc_easy", .7, .8], ["arc_challenge", .3, .4]]})
+    method = approx_run.DIRECT
+    common = ["--source-dir", str(source), "--methods", method, "--rotation-ranks", "0,2",
+              "--ranks", "2", "--device", "cpu", "--direct-outer-iters", "3", "--resume"]
+    approx_run.main(["--mode", "sweep", *common])
+    assert len(fits) == len(PROJECTIONS) and len(evaluations) == 2
+    assert groups_path.read_bytes() == grouping_content
+    assert not (source / "alignment/gpafull").exists()
+    out = source / method
+
+    def variant(rank):
+        return out / approx_run.method_id(rank, method)
+
+    for layer in (0, 1):
+        state = torch.load(variant(2) / f"compression/layer_{layer}.pt", weights_only=False)
+        for key in PROJECTIONS:
+            for i in (0, 1):
+                part = state["experts"][i][key]
+                assert part["rotation"] is None
+                if part["singleton"]:
+                    assert part["u"] is part["v"] is None
+                    weight = original_run.read_weights(model, layer, key, cfg)[i].to(torch.bfloat16)
+                    assert torch.equal(reconstruct_projection(state, key, i, 2, dtype=torch.bfloat16), weight)
+            if layer == 0:
+                assert state["experts"][2][key]["rotation"]["p"].dtype == torch.float32
+            else:
+                assert all(p[key]["rotation"] is None for p in state["experts"].values())
+
+    cosine = original_run.read_csv(out / "cosine_retention_summary.csv")
+    assert {r["scope"] for r in cosine} == {"all", "non_singleton", "within_group"}
+    assert all(r["cosine_full"] == "N/A" for r in cosine)
+    rows = original_run.read_csv(out / "comparison_summary.csv")
+    assert all(float(row["average_accuracy"]) == .5 for row in rows)
+    assert float(rows[0]["rotation_bytes"]) == 0.
+    assert float(rows[1]["rotation_bytes"]) > 0.
+    assert float(rows[1]["non_singleton_residual_norm_ratio"]) > float(rows[1]["residual_norm_ratio"])
+    assert len(list((out / "plots").glob("*.png"))) == 10
+    for layer in (0, 1):
+        original_run.atomic_torch(source / f"alignment/none/layer_{layer}.pt",
+                                  {"calibration_digest": original_run.digest(cfg)})
+    monkeypatch.setattr(original_run, "report", lambda *_: None)
+    original_run.compress(SimpleNamespace(output_dir=source, methods=["none"], ranks=[2], resume=True),
+                          model, cfg)
+    for layer in (0, 1):
+        rank0 = torch.load(variant(0) / f"compression/layer_{layer}.pt", weights_only=False)
+        none = torch.load(source / f"checkpoints/none/layer_{layer}.pt", weights_only=False)
+        assert storage_bytes(rank0, 2) == storage_bytes(none, 2)
+        for key in PROJECTIONS:
+            for i in range(5):
+                torch.testing.assert_close(reconstruct_projection(rank0, key, i, 2),
+                                           reconstruct_projection(none, key, i, 2), atol=0, rtol=0)
+
+    # Add a valid optional reference without a dense Q and regenerate the report.
+    a = approx_run.arguments(["--mode", "report", *common])
+    approx_run._source(a)
+    full_root = source / approx_run.SELECTIVE / approx_run.SELECTIVE_FULL
+    for layer in a.layers:
+        config = approx_run._selective_gpa_config(a, cfg, layer)
+        metadata = full_root / f"layer_{layer}_metadata.json"
+        original_run.atomic_json(metadata, {"config": config})
+        artifacts = [metadata]
+        for key in PROJECTIONS:
+            matrix = variant(2) / "alignment" / f"layer_{layer}_{key}/matrices.npz"
+            artifact = full_root / f"layer_{layer}_{key}_full.npz"
+            with np.load(matrix) as data:
+                approx_run._save_spectrum(artifact, {"cosine": data["cosine"]})
+            artifacts.append(artifact)
+        original_run.mark_complete(full_root / f"layer_{layer}.complete.json", config, artifacts)
+
+    markers = {p: p.stat().st_mtime_ns for p in out.rglob("*.complete.json")}
+    cache_files = [variant(rank) / f"evaluation/rank_2/eval_metrics.json" for rank in (0, 2)]
+    markers.update({p: p.stat().st_mtime_ns for p in cache_files})
+    with monkeypatch.context() as context:
+        context.setattr(original_run, "load_staging_model", lambda *_: pytest.fail("model reloaded on resume"))
+        for mode in ("align", "compress", "eval", "sweep", "report"):
+            approx_run.main(["--mode", mode, *common])
+    assert len(fits) == len(PROJECTIONS) and len(evaluations) == 2
+    assert all(p.stat().st_mtime_ns == stamp for p, stamp in markers.items())
+    cosine = original_run.read_csv(out / "cosine_retention_summary.csv")
+    row = next(r for r in cosine if r["rotation_rank"] == "2" and r["scope"] == "non_singleton")
+    assert float(row["full_gpa_cosine_improvement_retention"]) == pytest.approx(1.)
+
+    bench = approx_run.arguments(["--mode", "benchmark-forward", *common, "--benchmark-rotation-rank", "2",
+                                   "--benchmark-residual-rank", "2", "--benchmark-repeats", "1"])
+    approx_run._source(bench)
+    benchmark = approx_run.benchmark_forward(bench, cfg)
+    assert benchmark["rotation_macs_per_token"] > 0
+    assert benchmark["relative_output_error"] < .1
+
+    a.direct_settings = approx_run.DirectGPASettings(seed=43)
+    _, stamp = approx_run._rotation_source(a, cfg, 0, load=False)
+    assert not approx_run._cached_alignment(a, cfg, 0, 2, stamp)
