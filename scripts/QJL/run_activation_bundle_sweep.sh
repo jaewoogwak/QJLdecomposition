@@ -49,6 +49,12 @@ if [[ -n "${HELDOUT_SIZE:-}" ]]; then args+=(--heldout-size "$HELDOUT_SIZE"); fi
 if [[ -n "${CALIBRATION_BATCH_SIZE:-}" ]]; then args+=(--calibration-batch-size "$CALIBRATION_BATCH_SIZE"); fi
 if [[ -n "${CALIBRATION_BACKEND:-}" ]]; then args+=(--calibration-backend "$CALIBRATION_BACKEND"); fi
 if [[ -n "${HIDDEN_CACHE:-}" ]]; then args+=(--hidden-cache "$HIDDEN_CACHE"); fi
+if [[ -n "${CALIBRATION_DEVICE:-}" ]]; then args+=(--calibration-device "$CALIBRATION_DEVICE"); fi
+if [[ -n "${DEVICE:-}" ]]; then args+=(--device "$DEVICE"); fi
+if [[ -n "${LOCO_LAYER_RESIDENCY:-}" ]]; then args+=(--loco-layer-residency "$LOCO_LAYER_RESIDENCY"); fi
+if [[ -n "${LOCO_MEMORY_MODE:-}" ]]; then args+=(--loco-memory-mode "$LOCO_MEMORY_MODE"); fi
+if [[ -n "${LOCO_EXPERT_CHUNK_SIZE:-}" ]]; then args+=(--loco-expert-chunk-size "$LOCO_EXPERT_CHUNK_SIZE"); fi
+if [[ -n "${GPU_MEMORY_FRACTION:-}" ]]; then args+=(--gpu-memory-fraction "$GPU_MEMORY_FRACTION"); fi
 if [[ "${LENGTH_BUCKETING:-1}" == 0 ]]; then args+=(--no-length-bucketing); fi
 if [[ -n "${SVD_METHOD:-}" ]]; then args+=(--svd-method "$SVD_METHOD"); fi
 if [[ -n "${SVD_OVERSAMPLE:-}" ]]; then args+=(--svd-oversample "$SVD_OVERSAMPLE"); fi

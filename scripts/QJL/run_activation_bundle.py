@@ -10,6 +10,8 @@ import hashlib
 import json
 import math
 import os
+import pickle
+import zipfile
 import resource
 import sys
 import time
@@ -31,6 +33,8 @@ from rescode.qjl.activation_bundle_model import (CASES, FORMAT, CASE_E_SCALE_CON
                                                  analyze_offline_spectra, checkpoint_sizes,
                                                  compress_layer, load_checkpoint, loco_rotation_path)
 from rescode.qjl import activation_loco as loco
+from rescode.qjl.activation_residency import LayerResidency
+from rescode.qjl.loco.support import _oom
 from rescode.qjl.activation_bundle_model import KEYS, make_groups
 from rescode.qjl.activation_alignment import rotate_rows, similarity_metrics
 from rescode.qjl.activation_butterfly import apply_butterfly_batch, fit_joint_butterfly
@@ -39,14 +43,18 @@ from rescode.qjl.core import pack_signs
 from rescode.qjl.exponent_model import PROJECTIONS
 from rescode.qjl.base_bundle_analysis import StreamingRoutedMoments
 from rescode.qjl.activation_calibration import (FORMAT as CALIBRATION_FORMAT,
-                                                LOCO_PROBE_LIMIT, collect_layerwise, token_batches)
+                                                LOCO_PROBE_LIMIT, ReferenceLayerMoments, collect_layerwise,
+                                                covariance_complete, token_batches)
 from rescode.qjl.model_adapter import (model_spec_from_path, validate_model,
                                       manifest_architecture)
 from run_base_bundling import (DEFAULT_MODEL_PATH, ensure_model_snapshot, load_model, original_storage,
-                               save_csv, save_torch)
+                               save_csv, save_spectra, save_torch)
 
 DEFAULT_TASKS = "arc_easy,arc_challenge,hellaswag,winogrande"
 ALL_TASKS = "winogrande,arc_easy,arc_challenge,boolq,hellaswag,mmlu,openbookqa,rte"
+LOCO_EXECUTION_LABELS = ("execution_device", "loco_layer_residency_requested", "loco_layer_residency_used",
+                         "loco_solver_execution_device", "loco_solver_memory_mode_requested",
+                         "loco_solver_memory_mode_used")
 
 
 def arguments(argv=None):
@@ -62,6 +70,11 @@ def arguments(argv=None):
     p.add_argument("--heldout-size", type=int, default=128)
     p.add_argument("--calibration-batch-size", type=int, default=8)
     p.add_argument("--calibration-backend", choices=("reference", "layerwise"), default="layerwise")
+    p.add_argument("--calibration-device", choices=("auto", "cpu", "cuda"), default="auto")
+    p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p.add_argument("--loco-layer-residency", choices=("auto", "cpu", "gpu"), default="auto")
+    p.add_argument("--loco-memory-mode", choices=("auto", "resident", "staged"), default="auto")
+    p.add_argument("--loco-expert-chunk-size", type=int, default=4)
     p.add_argument("--hidden-cache", choices=("auto", "gpu", "cpu", "disk"), default="auto")
     p.add_argument("--length-bucketing", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--max-length", type=int, default=512)
@@ -131,6 +144,8 @@ def arguments(argv=None):
     p.add_argument("--resume", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
     args = p.parse_args(argv)
+    if not 0 < args.gpu_memory_fraction <= 1 or args.loco_expert_chunk_size < 1:
+        p.error("GPU memory fraction must be in (0, 1] and the LoCO expert chunk size must be positive")
     args.alignment = {"false": False, "true": True,
                       "butterfly": "butterfly", "loco": "loco"}[args.alignment]
     args.offline_gpa = args.offline_gpa == "true"
@@ -139,7 +154,8 @@ def arguments(argv=None):
             args.gpa_polar_backend != "svd"):
         p.error("--gpa-objective activation-simple requires --alignment True, "
                 "--gpa-solver legacy and --gpa-polar-backend svd")
-    args.spectrum_layers_explicit = "--spectrum-layers" in (argv if argv is not None else sys.argv[1:])
+    args.spectrum_layers_explicit = any(flag.split("=", 1)[0] == "--spectrum-layers"
+                                       for flag in (argv if argv is not None else sys.argv[1:]))
     if args.gpa_only and args.mode != "compress":
         p.error("--gpa-only requires --mode compress")
     if args.gpa_only and (args.alignment is not True or args.gpa_cache_dir is None):
@@ -412,7 +428,11 @@ def cache_complete(args, layers):
         fingerprint = _sha256(source)
         if old.get(f"{split}_sha256") != fingerprint:
             raise ValueError(f"{split} dataset differs from covariance cache")
-    return all(path.is_file() for path in shards)
+    spec = getattr(args, "model_spec", None)
+    if not spec or "hidden_size" not in spec:
+        return all(path.is_file() for path in shards)
+    dimensions = [(spec["hidden_size"], spec["intermediate_size"])] * spec["num_experts"]
+    return all(covariance_complete(path, dimensions) for path in shards)
 
 
 def _loco_probe_path(args, layer):
@@ -429,6 +449,15 @@ def _load_loco_probes(args, layer):
     record = torch.load(_loco_probe_path(args, layer), map_location="cpu", weights_only=True, mmap=True)
     if record["layer"] != layer or record["identity"] != _loco_probe_identity(args):
         raise ValueError(f"LoCO held-out probe fingerprint differs in layer {layer}")
+    spec = getattr(args, "model_spec", None)
+    if spec is not None:
+        shard = torch.load(args.cache_dir / f"heldout_layer_{layer}.pt", map_location="cpu",
+                           mmap=True, weights_only=True)
+        expected = {i: min(parts["gate"]["count"], LOCO_PROBE_LIMIT)
+                    for i, parts in shard["experts"].items() if parts.get("gate", {}).get("count")}
+        if set(expected) != set(record["probes"]) or any(
+                x.shape != (expected[i], spec["hidden_size"]) for i, x in record["probes"].items()):
+            raise ValueError(f"LoCO held-out probes differ from covariance routing in layer {layer}")
     if any(x.ndim != 2 or x.dtype != torch.bfloat16 or not 0 < len(x) <= LOCO_PROBE_LIMIT
            for x in record["probes"].values()):
         raise ValueError(f"invalid LoCO held-out FFN samples in layer {layer}")
@@ -442,7 +471,7 @@ def _pending_loco_probes(args, layers):
     for layer in layers:
         try:
             _load_loco_probes(args, layer)
-        except (OSError, ValueError, KeyError, RuntimeError):
+        except (OSError, ValueError, KeyError, RuntimeError, EOFError, pickle.UnpicklingError):
             pending[layer] = _loco_probe_path(args, layer)
     return pending
 
@@ -455,7 +484,7 @@ def _restore_calibration_paths(args):
         args.heldout_jsonl = Path(source["heldout_jsonl"])
 
 
-def calibrate(args, model, tokenizer, layers):
+def calibrate(args, model, tokenizer, layers, *, probe_layers=None):
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     calibration = _texts(args.calibration_jsonl, args.calibration_size)
@@ -468,7 +497,7 @@ def calibrate(args, model, tokenizer, layers):
     source = _cache_source(args, layers)
     source_path = args.cache_dir / "calibration_manifest.json"
     already_complete = cache_complete(args, layers)
-    probe_paths = _pending_loco_probes(args, layers)
+    probe_paths = _pending_loco_probes(args, layers if probe_layers is None else probe_layers)
     if already_complete and args.resume and not probe_paths:
         print("[calibrate] compatible covariance cache reused", flush=True)
         return
@@ -480,20 +509,31 @@ def calibrate(args, model, tokenizer, layers):
         atomic_json(source_path, source)
     probe_identity = _loco_probe_identity(args) if probe_paths else None
     probes_only = already_complete and args.resume and bool(probe_paths)
-    if args.calibration_backend == "layerwise" or probes_only:
+    started = time.perf_counter()
+    policy = getattr(args, "calibration_device", "auto")
+    device = _execution_device_option(policy)
+    # A direct caller may supply an existing device-mapped model. CLI callers
+    # use a CPU model and explicitly select the layer execution device.
+    layer_device = device if getattr(args, "staged_calibration", False) else None
+    if args.calibration_backend == "layerwise" or probes_only or layer_device is not None:
         texts = {"heldout": heldout} if probes_only else {"calibration": calibration, "heldout": heldout}
         batches = {split: token_batches(tokenizer, items, args.calibration_batch_size,
                                         args.max_length, args.length_bucketing)
                    for split, items in texts.items()}
         profiles, storage = collect_layerwise(model.model, batches, sorted(probe_paths) if probes_only else layers,
              args.cache_dir, hidden_cache=args.hidden_cache, resume=args.resume, profile=args.profile,
-             probe_paths=probe_paths, probe_identity=probe_identity)
-        atomic_json(args.cache_dir / "calibration_profile.json",
-                    {"backend": "layerwise", "hidden_cache": storage,
-                     "layers": profiles,
-                     "cpu_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
-                     "cache_bytes": sum(
-                         path.stat().st_size for path in args.cache_dir.rglob("*") if path.is_file())})
+             probe_paths=probe_paths, probe_identity=probe_identity, layer_device=layer_device,
+             collector_factory=ReferenceLayerMoments if args.calibration_backend == "reference"
+             and not probes_only else None)
+        profile_path = args.cache_dir / "calibration_profile.json"
+        result = {"backend": args.calibration_backend, "hidden_cache": storage,
+                  "wall_seconds": time.perf_counter() - started, "layers": profiles}
+        if probes_only and profile_path.is_file():
+            original = json.loads(profile_path.read_text())
+            result = {**original, "probe_replay": result}
+        result.update(cpu_peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+                      cache_bytes=sum(p.stat().st_size for p in args.cache_dir.rglob("*") if p.is_file()))
+        atomic_json(profile_path, result)
         return
     reference_profile = []
     for split, texts in (("calibration", calibration), ("heldout", heldout)):
@@ -1037,20 +1077,105 @@ def cache_gpa(args, model, layers):
     print(f"[gpa-only] cached {count} groups in {args.gpa_cache_dir}", flush=True)
 
 
+def _compress_loco_layer(block, layer, calibration, config, banks, heldout, args, bar,
+                         progress, alignment_history, analysis_rotations):
+    requested_device = args.device
+    if requested_device == "auto" and not getattr(args, "staged_compression", False):
+        requested_device = next(block.parameters()).device.type
+    device = _execution_device_option(requested_device)
+    solver = {"gpu_memory_fraction": args.gpu_memory_fraction,
+              "memory_mode": args.loco_memory_mode, "expert_chunk_size": args.loco_expert_chunk_size,
+              "profile": "detailed" if args.profile else "minimal"}
+    fallback, retries = None, 0
+    start_step = bar.n
+    while True:
+        residency = LayerResidency(block, config, device, args.loco_layer_residency, solver, fallback=fallback)
+        profile = {} if args.profile else None
+        try:
+            output = compress_layer(block, layer, calibration, config, banks, heldout,
+                                    profile=profile, progress=progress, alignment_history=alignment_history,
+                                    analysis_rotations=analysis_rotations, residency=residency)
+        except (RuntimeError, MemoryError) as error:
+            if device.type != "cuda" or not (_oom(error) or isinstance(error, MemoryError)):
+                raise
+            if residency.mode in ("layer", "projection"):
+                fallback = "projection" if residency.mode == "layer" else "group"
+            elif solver["expert_chunk_size"] > 1:
+                solver["expert_chunk_size"] = max(1, solver["expert_chunk_size"] // 2)
+            elif solver["memory_mode"] == "auto":
+                solver["memory_mode"] = "staged"
+            else:
+                raise RuntimeError(f"Case E layer {layer} could not fit on {device} "
+                                   "with group staging and an expert chunk of 1. "
+                                   "Free CUDA memory or explicitly select a different execution device.") from error
+            retries += 1
+            print(f"[compress] layer {layer}: CUDA workspace exhausted, retry {retries} "
+                  f"with weights={fallback or residency.mode}, solver={solver['memory_mode']}, "
+                  f"chunk={solver['expert_chunk_size']}", flush=True)
+        else:
+            return output, profile, {**residency.metrics(), "loco_layer_oom_retries": retries,
+                                     "loco_solver_requested_mode": args.loco_memory_mode,
+                                     "loco_solver_requested_chunk": args.loco_expert_chunk_size}
+        del residency
+        banks.clear()
+        if alignment_history is not None:
+            alignment_history.clear()
+        bar.n = start_step
+        bar.refresh()
+        torch.cuda.empty_cache()
+
+
+def _completed_loco_layer(paths, layer, config):
+    marker = next(path for path in paths if path.name == f"compression_layer_{layer}.json")
+    try:
+        record = json.loads(marker.read_text())
+        if record.get("layer") != layer:
+            return False
+        if "artifact_sizes" in record and record["artifact_sizes"] != {
+                p.name: p.stat().st_size for p in paths if p != marker}:
+            return False
+        # Historical LoCO writes this wall-time record last. Validate its
+        # constituent archive metadata before accepting the legacy marker.
+        for path in paths:
+            if not path.stat().st_size:
+                return False
+            if path.suffix == ".pt":
+                state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+                if state.get("layer") != layer or not state.get("projections"):
+                    return False
+                if path == loco_rotation_path(path.parent, layer) and (
+                        state.get("format") != loco.LAYER_FORMAT or state.get("options") != config["loco"]
+                        or state.get("model") != config["loco_model_identity"]):
+                    return False
+            if path.suffix == ".npz":
+                with np.load(path) as spectra:
+                    _ = spectra.files
+        return True
+    except (OSError, RuntimeError, ValueError, KeyError, EOFError, pickle.UnpicklingError, zipfile.BadZipFile):
+        return False
+
+
+def _compression_manifest(args, layers):
+    config = _config(args, layers)
+    manifest = args.checkpoint_dir / "manifest.json"
+    if manifest.exists():
+        old = json.loads(manifest.read_text())
+        if old.get("alignment") == "loco" and config.get("alignment") == "loco":
+            config["loco"]["gpu_memory_fraction"] = old["loco"]["gpu_memory_fraction"]
+        if old != config:
+            raise ValueError("checkpoint manifest differs; choose another directory")
+        if not args.resume:
+            raise FileExistsError("checkpoint exists; pass --resume")
+    return manifest, config
+
+
 def compress(args, model, layers):
     if not cache_complete(args, layers):
         raise FileNotFoundError("compatible calibration and held-out covariance shards are required")
     root = args.checkpoint_dir
     root.mkdir(parents=True, exist_ok=True)
-    config = _config(args, layers)
-    manifest = root / "manifest.json"
-    if manifest.exists():
-        old = json.loads(manifest.read_text())
-        if old != config:
-            raise ValueError("checkpoint manifest differs; choose another directory")
-        if not args.resume:
-            raise FileExistsError("checkpoint exists; pass --resume")
-    else:
+    manifest, config = _compression_manifest(args, layers)
+    if not manifest.exists():
         atomic_json(manifest, config)
     run_config = dict(config)
     using_loco = getattr(args, "alignment", False) == "loco"
@@ -1070,7 +1195,9 @@ def compress(args, model, layers):
 
     for layer in layers:
         paths = _layer_paths(root, layer, config)
-        if args.resume and all(path.exists() for path in paths):
+        completed = (_completed_loco_layer(paths, layer, config) if using_loco and config.get("alignment") == "loco"
+                     else all(path.is_file() for path in paths))
+        if args.resume and completed:
             if config.get("offline_gpa"):
                 for rank in config["ranks"]:
                     checkpoint_sizes(root, {**config, "layers": [layer]}, "E", rank)
@@ -1079,14 +1206,16 @@ def compress(args, model, layers):
             block = model.model.layers[layer].mlp
             block.experts = nn.ModuleList(nn.Identity() for _ in block.experts)
             continue
+        if using_loco and config.get("alignment") == "loco":
+            (root / f"compression_layer_{layer}.json").unlink(missing_ok=True)
         cal_path = args.cache_dir / f"calibration_layer_{layer}.pt"
         if not cal_path.exists():
             raise FileNotFoundError(f"run --mode calibrate first: {cal_path}")
-        calibration = torch.load(cal_path, map_location="cpu", weights_only=False)
+        calibration = torch.load(cal_path, map_location="cpu", weights_only=True, mmap=True)
         held_path = args.cache_dir / f"heldout_layer_{layer}.pt"
         if not held_path.exists():
             raise FileNotFoundError(f"held-out covariance cache missing: {held_path}")
-        heldout = torch.load(held_path, map_location="cpu", weights_only=False)
+        heldout = torch.load(held_path, map_location="cpu", weights_only=True, mmap=True)
         if using_loco:
             heldout["loco_probes"] = _load_loco_probes(args, layer)
         if torch.cuda.is_available():
@@ -1098,11 +1227,18 @@ def compress(args, model, layers):
                          (args.spectrum_analysis == "full" or
                           (args.spectrum_analysis == "sampled" and layer in args.spectrum_layers)))
         analysis_rotations = {} if analyze_layer else None
-        base, factors, refined, records, spectra = compress_layer(model.model.layers[layer].mlp,
-                                            layer, calibration, run_config, banks, heldout,
-                                            profile=stage_profile, progress=progress,
-                                            alignment_history=alignment_history,
-                                            analysis_rotations=analysis_rotations)
+        execution_metrics = {}
+        block = model.model.layers[layer].mlp
+        if using_loco:
+            artifacts, stage_profile, execution_metrics = _compress_loco_layer(
+                block, layer, calibration, run_config, banks, heldout, args, bar, progress,
+                alignment_history, analysis_rotations)
+            base, factors, refined, records, spectra = artifacts
+            del artifacts
+        else:
+            base, factors, refined, records, spectra = compress_layer(
+                block, layer, calibration, run_config, banks, heldout, profile=stage_profile,
+                progress=progress, alignment_history=alignment_history, analysis_rotations=analysis_rotations)
         bar.set_description_str(f"[compress] layer {layer}: checkpoint", refresh=False)
         checkpoint_started = time.perf_counter()
         if config.get("alignment") != "butterfly":
@@ -1153,12 +1289,15 @@ def compress(args, model, layers):
                  [{key: row.get(key) for key in fields} for row in records])
         if config.get("spectrum_analysis", "full" if config.get("offline_gpa") or
                       config.get("diagnostics", "full") == "full" else "none") != "none":
-            np.savez_compressed(root / f"spectrum_layer_{layer}.npz", **spectra)
-        if alignment_history:
+            save_spectra(root / f"spectrum_layer_{layer}.npz", spectra)
+        if alignment_history or config.get("alignment") == "loco":
             atomic_json(root / f"alignment_history_layer_{layer}.json", alignment_history)
         checkpoint_seconds = factor_checkpoint_seconds + time.perf_counter() - diagnostic_io_started
         total_compression_seconds = time.perf_counter() - started
-        exclusive_stages = dict(stage_profile or {})
+        sd = stage_profile or {}
+        svd_counts = {key: value for key, value in sd.items() if key.endswith("_calls")}
+        stage_seconds = {key: value for key, value in sd.items() if key not in svd_counts}
+        exclusive_stages = dict(stage_seconds)
         for parent, children in (
                 ("alignment_seconds", ("gpa_fitting_seconds", "alignment_diagnostics_seconds")),
                 ("covariance_eigendecomposition_and_projection_seconds",
@@ -1168,12 +1307,31 @@ def compress(args, model, layers):
                 exclusive_stages[parent] = max(0., exclusive_stages[parent] -
                     sum(stage_profile.get(child, 0.) for child in children))
         exclusive_stages.pop("activation_aware_residual_svd_seconds", None)
+        if using_loco:
+            group_rows = {(row["projection"], row["group"]): row for row in records}
+            rows = list(group_rows.values())
+            execution_metrics.update(
+                calibration_shards_reused=2,
+                rotation_cache_hits=sum(int(row.get("loco_fit_cache_hit", 0)) for row in rows),
+                rotation_cache_misses=sum(int(row.get("loco_outer_iterations", 0) > 0
+                                               and not row.get("loco_fit_cache_hit")) for row in rows),
+                solver_oom_retries=sum((row.get("loco_solver_oom_retry_count") or 0)
+                                       for row in rows if not row.get("loco_fit_cache_hit")),
+                **{key: sum((row.get(f"loco_solver_{key}") or 0.) for row in rows)
+                   for key in ("optimization_forward_seconds", "optimization_backward_seconds",
+                               "adam_seconds", "transfer_seconds")})
+            execution_metrics.update({key: sorted({row[key] for row in rows if row.get(key) is not None})
+                                      for key in ("loco_solver_memory_mode_used", "loco_solver_batch_size_used")})
         atomic_json(root / f"compression_layer_{layer}.json", {
             "layer": layer, "wall_seconds": total_compression_seconds,
+            **({"loco_execution": execution_metrics} if using_loco else {}),
+            **({"artifact_sizes": {p.name: p.stat().st_size for p in paths
+                                   if p.name != f"compression_layer_{layer}.json"}}
+               if config.get("alignment") == "loco" else {}),
             "total_compression_seconds": total_compression_seconds,
             "compression_without_spectrum_seconds": compression_without_spectrum_seconds,
             "spectrum_analysis_seconds": spectrum_analysis_seconds,
-            "profile_enabled": args.profile, "stages": stage_profile or {},
+            "profile_enabled": args.profile, "stages": stage_seconds, "svd_calls": svd_counts,
             "stages_exclusive": exclusive_stages,
             "stage_time_basis": "CUDA events for GPU stages; wall clock for CPU stages",
             "checkpoint_io_seconds": checkpoint_seconds,
@@ -1184,7 +1342,9 @@ def compress(args, model, layers):
                         (r["projection"], r["group"]): r for r in records
                         if "loco_fit_seconds" in r}.values())} if using_loco else {}),
             "gpu_peak_allocated_bytes": [torch.cuda.max_memory_allocated(i)
-                                         for i in range(torch.cuda.device_count())]})
+                                         for i in range(torch.cuda.device_count())],
+            "gpu_peak_reserved_bytes": [torch.cuda.max_memory_reserved(i)
+                                        for i in range(torch.cuda.device_count())]})
         block = model.model.layers[layer].mlp
         block.experts = nn.ModuleList(nn.Identity() for _ in block.experts)
         del calibration, heldout, base, factors, refined, records, spectra
@@ -1213,7 +1373,7 @@ def _resident(model):
             for rotation in getattr(expert, "rotations", {}).values():
                 if isinstance(rotation, loco.LocoInputRotation):
                     buckets = ((rotation.u, loco_parameters), (rotation.v, loco_parameters),
-                               (rotation.reduced, loco_runtime))
+                               *((tensor, loco_runtime) for tensor in rotation.runtime_tensors()))
                 else:
                     tensors = ((rotation.angles, rotation.cosines, rotation.sines)
                                if hasattr(rotation, "angles") else (rotation.q,))
@@ -1245,6 +1405,7 @@ def evaluation_signature(args, case, rank):
             "model_identity": _model_identity(args.model_path),
             **_architecture(args),
             "checkpoint_dir": (str(args.checkpoint_dir) if case != "original" else None),
+            **({"execution_device": args.device} if getattr(args, "device", "auto") != "auto" else {}),
             "checkpoint_manifest_sha256": (_sha256(manifest) if case != "original" and
                                             manifest.exists() else None)}
     if args.offline_gpa and case != "original":
@@ -1475,9 +1636,9 @@ def report(args):
                         (32, 64, 128, 256, 512, 1024)))
             fields = tuple(dict.fromkeys((*fields, *(
                 name for row in all_rows for name in row
-                if name.startswith(("aligned_residual_", "rotation_correction_",
-                                    "original_residual_", "loco_")) or name in (
-                    "weight_error_fro", "activation_error_fro", "base_weight_error_fro")))))
+                if name not in LOCO_EXECUTION_LABELS and
+                (name.startswith(("aligned_residual_", "rotation_correction_", "original_residual_", "loco_"))
+                 or name in ("weight_error_fro", "activation_error_fro", "base_weight_error_fro"))))))
             for row in all_rows:
                 key = (row["case"], int(row["rank"]))
                 grouped.setdefault(key, []).append(row)
@@ -1519,6 +1680,10 @@ def report(args):
                         if values:
                             summary[f"mean_{field}"] = sum(values) / len(values)
                     group_rows = {(row["projection"], row["group"]): row for row in rows}
+                    for field in LOCO_EXECUTION_LABELS:
+                        modes = sorted({row[field] for row in group_rows.values() if row.get(field)})
+                        if modes:
+                            summary[field] = ",".join(modes)
                     for field in ("candidate_flips", "accepted_flips", "loco_committed_flips",
                                   "loco_refine_rollback_count", "loco_bit_refine_rollback_count"):
                         counts = [int(row[field]) for row in group_rows.values()
@@ -1617,7 +1782,9 @@ def report(args):
              f"Per-expert records: {len(all_rows)}", ""]
     if config:
         total_seconds = 0.
-        peaks = []
+        peaks, reserved_peaks = [], []
+        execution_layers = []
+        svd_counts = {}
         cpu_peaks = []
         cache_bytes = 0
         stage_totals = {}
@@ -1627,6 +1794,9 @@ def report(args):
                 item = json.loads(path.read_text())
                 total_seconds += item["wall_seconds"]
                 peaks.extend(item["gpu_peak_allocated_bytes"])
+                reserved_peaks.extend(item.get("gpu_peak_reserved_bytes", []))
+                if "loco_execution" in item:
+                    execution_layers.append({"layer": layer, **item["loco_execution"]})
                 cpu_peaks.append(item.get("cpu_peak_rss_bytes", 0))
                 cache_bytes += item.get("covariance_cache_bytes", 0)
                 if "loco_fitting_seconds" in item:
@@ -1634,8 +1804,11 @@ def report(args):
                 stage_totals["checkpoint_io_seconds"] = (
                     stage_totals.get("checkpoint_io_seconds", 0.) +
                     item.get("checkpoint_io_seconds", 0.))
-                for name, seconds in item.get("stages", {}).items():
-                    stage_totals[name] = stage_totals.get(name, 0.) + seconds
+                for name, value in item.get("svd_calls", {}).items():
+                    svd_counts[name] = svd_counts.get(name, 0) + value
+                for name, value in item.get("stages", {}).items():
+                    totals = svd_counts if name.endswith("_calls") else stage_totals
+                    totals[name] = totals.get(name, 0) + value
         calibration_profile_path = args.cache_dir / "calibration_profile.json"
         calibration_profile = (json.loads(calibration_profile_path.read_text())
                                if calibration_profile_path.exists() else None)
@@ -1654,14 +1827,18 @@ def report(args):
         exclusive_stages.pop("activation_aware_residual_svd_seconds", None)
         atomic_json(out / "stage_profile.json", {"calibration": calibration_profile,
                     "compression_stage_seconds": exclusive_stages,
+                    "compression_svd_calls": svd_counts,
+                    "loco_layers": execution_layers,
                     "compression_inclusive_stage_seconds": stage_totals,
                     "compression_wall_seconds": total_seconds,
                     "compression_peak_gpu_bytes": max(peaks, default=0),
+                    "compression_peak_gpu_reserved_bytes": max(reserved_peaks, default=0),
                     "compression_peak_cpu_rss_bytes": max(cpu_peaks, default=0),
                     "selected_covariance_cache_bytes": cache_bytes})
         if total_seconds:
             lines += [f"Compression time across completed layers: {total_seconds:.1f} s.",
                       f"Peak GPU allocation during compression: {max(peaks, default=0)} bytes.",
+                      f"Peak GPU reserved during compression: {max(reserved_peaks, default=0)} bytes.",
                       f"Peak CPU RSS during compression: {max(cpu_peaks, default=0)} bytes.",
                       f"Selected covariance cache bytes: {cache_bytes}.", ""]
         if calibration_profile:
@@ -1752,6 +1929,14 @@ def _report_loco_comparison(baseline, config, rows, output):
         comparisons.append(dict(residual_rank=rank, projection=projection, metric=field,
             count=len(pairs), baseline=baseline_mean, loco=loco_mean, delta=loco_mean - baseline_mean))
     save_csv(output / "loco_vs_identity.csv", comparisons)
+
+
+def _execution_device_option(requested):
+    if requested == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but unavailable. Check the NVIDIA driver and PyTorch installation.")
+    if requested == "auto":
+        requested = "cuda" if torch.cuda.is_available() else "cpu"
+    return torch.device(requested)
 
 
 def main(argv=None):
@@ -1846,7 +2031,11 @@ def main(argv=None):
                   "--cases", ",".join(args.cases),
                   "--diagnostics", args.diagnostics,
                   "--calibration-backend", args.calibration_backend,
-                  "--hidden-cache", args.hidden_cache]
+                  "--hidden-cache", args.hidden_cache,
+                  "--calibration-device", args.calibration_device, "--device", args.device,
+                  "--loco-layer-residency", args.loco_layer_residency,
+                  "--loco-memory-mode", args.loco_memory_mode,
+                  "--loco-expert-chunk-size", str(args.loco_expert_chunk_size)]
         if args.alignment is True:
             common += ["--alignment", "True", "--alignment_block_size", str(args.alignment_block_size)]
             common += ["--gpa-solver", args.gpa_solver, "--gpa-svd-driver", args.gpa_svd_driver,
@@ -1899,6 +2088,7 @@ def main(argv=None):
                 ranks = args.ranks if case in ("C", "D", "E") else [0]
                 for rank in ranks:
                     if args.resume and completed_eval_matches(args, case, rank):
+                        print(f"[eval] compatible result reused: {eval_result_path(args, case, rank)}", flush=True)
                         continue
                     subprocess.run(common + ["--mode", "eval", "--case", case,
                                              "--rank", str(rank)], check=True)
@@ -1928,10 +2118,32 @@ def main(argv=None):
     if args.gpa_only and args.gpa_objective == "activation-simple":
         if not cache_complete(args, select(args.layers, args.model_spec["num_layers"])):
             raise FileNotFoundError("compatible calibration covariance shards are required for activation-simple GPA-only")
+    incomplete_layers = None
     if args.mode == "compress" and not args.gpa_only:
-        if not cache_complete(args, select(args.layers, args.model_spec["num_layers"])):
+        selected = select(args.layers, args.model_spec["num_layers"])
+        if not cache_complete(args, selected):
             raise FileNotFoundError("compatible calibration and held-out covariance shards are required")
-    model, tokenizer = load_model(args.model_path, args.gpu_memory_fraction)
+        if args.resume and _checkpoint_alignment(args) == "loco":
+            manifest, config = _compression_manifest(args, selected)
+            if manifest.is_file():
+                incomplete_layers = [layer for layer in selected if not _completed_loco_layer(
+                    _layer_paths(args.checkpoint_dir, layer, config), layer, config)]
+                if not incomplete_layers:
+                    print(f"[compress] {len(selected)} compatible LoCO layer checkpoints reused", flush=True)
+                    report(args)
+                    return
+    if args.mode == "calibrate":
+        _execution_device_option(args.calibration_device)
+        args.staged_calibration = True
+        model, tokenizer = load_model(args.model_path, args.gpu_memory_fraction, device_map="cpu")
+    else:
+        _execution_device_option(args.device)
+        args.staged_compression = args.mode == "compress" and args.alignment == "loco"
+        cpu_storage = args.device == "cpu" or args.staged_compression
+        if cpu_storage:
+            model, tokenizer = load_model(args.model_path, args.gpu_memory_fraction, device_map="cpu")
+        else:
+            model, tokenizer = load_model(args.model_path, args.gpu_memory_fraction)
     validate_model(model)
     layers = ([args.model_spec["num_layers"] // 2]
               if args.mode in ("alignment-study", "alignment-compare") and args.layers == "all" else
@@ -1947,11 +2159,13 @@ def main(argv=None):
     elif args.mode == "calibrate":
         calibrate(args, model, tokenizer, layers)
     elif args.mode == "compress":
-        if _pending_loco_probes(args, layers):
+        probe_layers = layers if incomplete_layers is None else incomplete_layers
+        if _pending_loco_probes(args, probe_layers):
             _restore_calibration_paths(args)
             calibration_args = argparse.Namespace(**vars(args))
             calibration_args.resume = True
-            calibrate(calibration_args, model, tokenizer, layers)
+            calibration_args.staged_calibration = True
+            calibrate(calibration_args, model, tokenizer, layers, probe_layers=probe_layers)
         compress(args, model, layers)
     else:
         evaluate(args, model, tokenizer, layers)

@@ -1013,3 +1013,67 @@ The source code includes work derived from ResCode and its dependencies.
 Retain the included [MIT license](LICENSE) and any file-level notices when
 redistributing it. The original documentation lists additional upstream
 attributions.
+
+### Case E with Weight LoCO on OLMoE
+
+From the repository root, use an installed project Python environment and a
+local OLMoE snapshot path. If the recognized snapshot directory is incomplete,
+the model loader downloads the missing Hugging Face files. A fresh run uses
+the existing WikiText-103 selection with 512 calibration and 128 held-out
+samples by default.
+
+```bash
+model="$HOME/models/OLMoE-1B-7B-0125-Instruct"
+cache=results/olmoe/OLMoE-1B-7B-0125-Instruct/shared_cache
+out=results/olmoe/casee_loco_k4_q256_fresh
+
+.venv/bin/python scripts/QJL/run_activation_bundle.py \
+  --mode sweep --model-path "$model" --cache-dir "$cache" --output-dir "$out" \
+  --layers all --cases E --group-size 4 --pairing similarity \
+  --alignment loco --rotation-rank 256 --ranks 0,128 --svd-method exact \
+  --calibration-device cuda --hidden-cache disk --device cuda \
+  --loco-layer-residency auto --loco-memory-mode auto --loco-expert-chunk-size 4 \
+  --gpu-memory-fraction 0.94 --task arc_easy,arc_challenge --backend triton \
+  --eval-batch-size 16 --profile --resume
+```
+
+For an interrupted run, repeat its original `--mode sweep` command with the
+same experiment options, `--output-dir`, `--checkpoint-dir` if provided, and
+`--cache-dir`. Append the following options to select staged CUDA execution
+and resume from the existing artifacts.
+
+```bash
+--calibration-device cuda --hidden-cache disk --device cuda \
+--loco-layer-residency auto --loco-memory-mode auto --loco-expert-chunk-size 4 \
+--gpu-memory-fraction 0.94 --resume
+```
+
+Supply the original `--calibration-jsonl` and `--heldout-jsonl` if those
+files moved. Their fingerprints must still match the manifest. Disk mode
+keeps the newest completed hidden shard per split and uses it to continue
+after interruption. CPU mode keeps hidden states in memory and replays the
+necessary layers after a restart. Existing covariance shards with valid
+dimensions and routed counts are reused in either mode. Missing LoCO probes
+are backfilled with the same staged decoder path.
+
+- `--calibration-device auto|cpu|cuda` chooses where native decoder forwards
+  run. CUDA calibration keeps the BF16 model on the CPU and stages one layer
+  for both splits. Each split releases its FP32 covariance accumulators before
+  the next split starts.
+- `--device auto|cpu|cuda` selects compression and evaluation execution.
+  `--loco-layer-residency auto` budgets FP32 weights against the available
+  GPU workspace. `gpu` requests GPU residency with fallback, and `cpu`
+  stages one group at a time onto the compute device. The solver has its own
+  `--loco-memory-mode auto|resident|staged` and expert chunk size. CUDA
+  retries discard the partial layer and keep computation on CUDA.
+- Rotation caches are keyed by model, grouping, rotation rank, solver
+  settings, and compute device. Multiple residual ranks share one BF16
+  rotation sidecar, one initial exact factorization per expert, and a
+  group-scoped cache of residual spectra. `--spectrum-analysis none` skips
+  optional LoCO spectrum decompositions. `sampled` selects the layers in
+  `--spectrum-layers`, and `full` collects spectra for all selected layers.
+- `calibration_profile.json`, `compression_layer_*.json`,
+  `stage_profile.json`, and `loco_by_group.csv` record execution and memory.
+  Enable `--profile` for CUDA stage timings and SVD counts. Evaluation
+  reports inference latency and transient structured rotation storage.
+  Inference BPW uses the serialized checkpoint files.

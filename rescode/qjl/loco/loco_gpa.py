@@ -47,6 +47,7 @@ class LocoSettings:
 @dataclass
 class LocoResult(DirectGPAResult):
     centroid: torch.Tensor | None = None
+    normalized_weights: torch.Tensor | None = None
 
 
 def capped_rank(rank, dimension):
@@ -189,7 +190,7 @@ def _plan(weights, rank, device, settings, max_batch, memory_mode):
 @torch.no_grad()
 def _fit(weights, rank, device, settings, ids, mode, batch, stop, *, started,
          centroid_init="anchor", target=None, starting=None, normalized_input=False,
-         return_center=False, reset_peak_memory=True):
+         return_center=False, reset_peak_memory=True, return_normalized=False):
     profile = _Profile(device, settings.profile)
     storage = device if mode == "resident" else torch.device("cpu")
     if device.type == "cuda" and reset_peak_memory:
@@ -217,7 +218,7 @@ def _fit(weights, rank, device, settings, ids, mode, batch, stop, *, started,
             initial_target_objective = before = objective = float(initial_losses.sum()) / denominator
         elif centroid_init == "anchor":
             initial_target_objective += len(weights) * float(_sse(normalized[0], identity_mean)) / denominator
-        z_all = normalized if normalized.is_cuda else _move(normalized, storage, profile)
+        z_all = _move(normalized, storage, profile)
         del normalized
         anchor = _move(z_all[0], device, profile)
         accepted_center = _move(identity_mean, device, profile)
@@ -367,12 +368,14 @@ def _fit(weights, rank, device, settings, ids, mode, batch, stop, *, started,
         summary.setdefault(name, None if settings.profile == "minimal" and name in (
             "linear_solve_seconds", "adam_seconds", "initialization_qr_seconds",
             "initialization_eigh_seconds") else 0.)
-    return LocoResult(rotations, experts, summary, history, move(accepted_center, "cpu") if return_center else None)
+    return LocoResult(rotations, experts, summary, history,
+                      move(accepted_center, "cpu") if return_center else None,
+                      z_all if return_normalized else None)
 
 
 def fit_loco_gpa(weights, rank, *, device, settings=LocoSettings(), expert_ids=None, stop=None,
                  centroid_init="anchor", fixed_center=None, starting=None, normalized=False,
-                 return_center=False, reset_peak_memory=True):
+                 return_center=False, reset_peak_memory=True, return_normalized=False):
     if not weights or weights[0].ndim != 2 or any(w.shape != weights[0].shape for w in weights):
         raise ValueError("LoCO GPA requires equal weight matrices")
     rank = capped_rank(rank, weights[0].shape[1])
@@ -384,9 +387,9 @@ def fit_loco_gpa(weights, rank, *, device, settings=LocoSettings(), expert_ids=N
             or (starting is not None and (len(starting) != len(weights) or starting[0] is not None))):
         raise ValueError("invalid LoCO initialization")
     options = {}
-    if centroid_init != "anchor" or fixed_center is not None or starting is not None or normalized or return_center:
+    if centroid_init != "anchor" or fixed_center is not None or starting is not None or normalized or return_center or return_normalized:
         options = dict(centroid_init=centroid_init, target=fixed_center, starting=starting,
-                       normalized_input=normalized, return_center=return_center)
+                       normalized_input=normalized, return_center=return_center, return_normalized=return_normalized)
     device = torch.device(device)
     mode_requested = settings.memory_mode
     limit = min(settings.expert_chunk_size, max(1, len(weights) - int(fixed_center is None)))
@@ -425,7 +428,7 @@ def fit_loco_gpa(weights, rank, *, device, settings=LocoSettings(), expert_ids=N
 
 
 @torch.no_grad()
-def loco_factor_diagnostics(weight, rotation, runtime=None):
+def loco_factor_diagnostics(weight, rotation, runtime=None, aligned_weight=None):
     """Use only the Cayley factors and small lifted Gram matrices."""
     from .loco_rotation import rotation_macs, rotation_storage_bytes
     from .loco_rotation import loco_runtime_bytes, loco_workspace_bytes
@@ -441,12 +444,14 @@ def loco_factor_diagnostics(weight, rotation, runtime=None):
     if rotation is None:
         return row
     weight = weight.float()
-    u, v = (rotation[key].to(device=weight.device, dtype=torch.float32) for key in ("loco_u", "loco_v"))
     if runtime is None:
+        u, v = (rotation[key].to(device=weight.device, dtype=torch.float32)
+                for key in ("loco_u", "loco_v"))
         x, y, eye, system = cayley_system(u, v)
         h = solve_cayley(system, eye)
     else:
         x, y, h = runtime.x, runtime.y, runtime.h
+        v, u = y.chunk(2, dim=-1)
         system = torch.eye(h.shape[-1], dtype=h.dtype, device=h.device) - y.T @ x
     finite = int((~u.isfinite()).sum() + (~v.isfinite()).sum())
     runtime_nonfinite = int((~h.isfinite()).sum())
@@ -473,7 +478,9 @@ def loco_factor_diagnostics(weight, rotation, runtime=None):
     projected = (weight @ y).double()
     gram_norm = torch.linalg.vector_norm(weight @ weight.T).clamp_min(1e-30)
     runtime = LocoRuntime(x, y, h)
-    roundtrip = apply_loco(apply_loco(weight, runtime), runtime, transpose=True)
+    if aligned_weight is None:
+        aligned_weight = apply_loco(weight, runtime)
+    roundtrip = apply_loco(aligned_weight, runtime, transpose=True)
     row.update(effective_rotation_rank=int((squared > threshold).sum()),
         qhat_orthogonality_error=float(lifted_norm(q_defect, g)) / math.sqrt(weight.shape[-1]),
         gram_preservation_relative_error=float(

@@ -123,15 +123,15 @@ def ensure_model_snapshot(source: Path):
     return source
 
 
-def load_model(source: Path, memory_fraction: float):
+def load_model(source: Path, memory_fraction: float, *, device_map="auto"):
     source = ensure_model_snapshot(source)
     max_memory = None
-    if torch.cuda.is_available():
+    if device_map == "auto" and torch.cuda.is_available():
         max_memory = {i: int(torch.cuda.get_device_properties(i).total_memory * memory_fraction)
                       for i in range(torch.cuda.device_count())}
         max_memory["cpu"] = "128GiB"
     model = AutoModelForCausalLM.from_pretrained(str(source), torch_dtype=torch.bfloat16,
-        device_map="auto", low_cpu_mem_usage=True, trust_remote_code=True,
+        device_map=device_map, low_cpu_mem_usage=True, trust_remote_code=True,
         max_memory=max_memory)
     model.eval()
     tokenizer = AutoTokenizer.from_pretrained(str(source), trust_remote_code=True)

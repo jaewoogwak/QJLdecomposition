@@ -365,8 +365,9 @@ class StreamingRoutedMoments:
     are the tensors passed into the real experts; no expert forward is replayed.
     """
 
-    def __init__(self, model, layers, probe_limit=32, profile=False):
+    def __init__(self, model, layers, probe_limit=32, profile=False, *, block=None):
         self.model = model
+        self.block = block
         self.layers = layers
         self.probe_limit = probe_limit
         self.profile_enabled = profile
@@ -380,7 +381,7 @@ class StreamingRoutedMoments:
 
     def _install(self):
         for layer in self.layers:
-            block = self.model.model.layers[layer].mlp
+            block = self.block if self.block is not None else self.model.model.layers[layer].mlp
             n = len(block.experts)
             self.coroute[layer] = torch.zeros(n, n, dtype=torch.int64)
             self.handles.append(block.gate.register_forward_hook(self._router_hook(layer, block)))
@@ -487,3 +488,6 @@ class StreamingRoutedMoments:
         for handle in self.handles:
             handle.remove()
         self.handles.clear()
+        self.stats.clear()
+        self.selected.clear()
+        self.mask = None

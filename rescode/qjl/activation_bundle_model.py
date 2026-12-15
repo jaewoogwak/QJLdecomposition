@@ -12,6 +12,7 @@ import hashlib
 import math
 import os
 import time
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
@@ -448,11 +449,8 @@ def _full_spectrum_metrics(singular, source_energy, prefix):
     return result
 
 
-def _loco_spectra(spectra, key, residual, root, singular, residual_activation_energy,
+def _loco_spectra(spectra, key, residual, ordinary, singular, residual_activation_energy,
                   weight, activation_energy, prefix):
-    ordinary = torch.linalg.svdvals(residual.float())
-    if not singular.numel():
-        singular = torch.linalg.svdvals(residual.float() @ root)
     spectra[f"{key}_ordinary"] = ordinary.cpu().numpy()
     spectra[f"{key}_activation"] = singular.cpu().numpy()
     return {
@@ -462,7 +460,7 @@ def _loco_spectra(spectra, key, residual, root, singular, residual_activation_en
     }
 
 
-def _loco_heldout_ffn(block, layer, config, banks, refined, factors, probes, records, device):
+def _loco_heldout_ffn(block, layer, config, banks, refined, factors, probes, records, device, residency):
     """Compare actual routed held-out inputs without storing reconstructed weights."""
     indexed = {(r["projection"], r["expert"], r["rank"]): r for r in records if r["case"] == "E"}
     first = next(iter(refined.values()))["projections"]
@@ -472,13 +470,15 @@ def _loco_heldout_ffn(block, layer, config, banks, refined, factors, probes, rec
         x = x.to(device, torch.float32)
         originals, runtime, projections = {}, {}, {}
         for key in KEYS:
-            originals[key] = materialize_expert_weight(block, layer, expert, key, config, device).float()
+            originals[key] = (residency.weight(key, expert) if residency is not None else
+                              materialize_expert_weight(block, layer, expert, key, config, device)).float()
             part = first[key]
             factor = part.get("rotations", {}).get(expert)
             runtime[key] = prepare_loco(factor, device) if factor is not None else None
             width = part["shape"][1]
             projections[key] = bank_for(banks, width, config["qjl_d_factor"], config["projection_seed"]).get(width, device)
         reference = (torch.nn.functional.silu(x @ originals["gate"].T) * (x @ originals["up"].T)) @ originals["down"].T
+        rotated_input = {key: rotate_rows(x, runtime[key]) for key in ("gate", "up")}
         for rank, state in refined.items():
             approximations = {}
             for key, part in state["projections"].items():
@@ -491,12 +491,12 @@ def _loco_heldout_ffn(block, layer, config, banks, refined, factors, probes, rec
 
             def project(key, value, residual):
                 base, u, v = approximations[key]
-                rotated = rotate_rows(value, runtime[key])
-                return rotated @ base.T + (rotated @ v.T @ u.T if residual and u.shape[1] else 0)
+                return value @ base.T + (value @ v.T @ u.T if residual and u.shape[1] else 0)
 
             for include_residual, label in ((False, "base"), (True, "final")):
-                inner = torch.nn.functional.silu(project("gate", x, include_residual)) * project("up", x, include_residual)
-                output = project("down", inner, include_residual)
+                inner = (torch.nn.functional.silu(project("gate", rotated_input["gate"], include_residual))
+                         * project("up", rotated_input["up"], include_residual))
+                output = project("down", rotate_rows(inner, runtime["down"]), include_residual)
                 row = indexed["down", expert, rank]
                 row[f"loco_{label}_heldout_ffn_relative_l2"] = loco.relative_l2(output, reference)
                 row["loco_heldout_ffn_tokens"] = len(x)
@@ -563,7 +563,7 @@ def analyze_offline_spectra(block, layer, calibration, config, banks, refined,
 @torch.no_grad()
 def compress_layer(block, layer, calibration, config, banks, heldout=None, profile=None,
                    progress=None, alignment_history=None, analysis_rotations=None,
-                   gpa_only=False):
+                   gpa_only=False, residency=None):
     """Compress one layer; covariance and original weights die with this call."""
     n_experts = len(block.experts)
     k = config["group_size"]
@@ -582,6 +582,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     alignment = config.get("alignment", False)
     loco_analysis = alignment == "loco" or config.get("loco_identity_analysis", False)
     is_loco_alignment = alignment == "loco" and config["loco"]["rotation_rank"] > 0
+    loco_spectra_selected = loco_analysis and compare_spectra
+    reuse_exact = is_loco_alignment and config["svd_method"] == "exact"
+    svd_counts = {"initial_svd_calls": 0, "refined_svd_calls": 0, "ordinary_spectrum_svd_calls": 0,
+                  "activation_spectrum_svd_calls": 0}
     if alignment == "loco" and not is_loco_alignment:
         alignment = False
     offline_gpa = config.get("offline_gpa", False)
@@ -609,10 +613,14 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                       "projections": {}} for rank in ranks}
     records, spectra = [], {}
     shared_input_cache = {}
+    loco_input_cache_bytes = 0
+    loco_input_cache_limit = 256 * 1024**2
     original_root_cache = {}
     shared_g32 = None
     pending_events = []
-    execution_device = _execution_device(block)
+    group_profile = {}
+    profile_group = None
+    execution_device = residency.device if residency is not None else _execution_device(block)
     cuda_timing = execution_device.type == "cuda"
 
     def stage_start():
@@ -620,7 +628,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             return None
         if cuda_timing:
             event = torch.cuda.Event(enable_timing=True)
-            event.record()
+            event.record(torch.cuda.current_stream(execution_device))
             return event
         return time.perf_counter()
 
@@ -628,14 +636,42 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         if started is not None:
             if isinstance(started, torch.cuda.Event):
                 ended = torch.cuda.Event(enable_timing=True)
-                ended.record()
-                pending_events.append((name, started, ended))
+                ended.record(torch.cuda.current_stream(execution_device))
+                pending_events.append((name, started, ended, profile_group))
                 return 0.
             elapsed = time.perf_counter() - started
             profile[name] = profile.get(name, 0.) + elapsed
+            if profile_group is not None:
+                stages = group_profile.setdefault(profile_group, {})
+                stages[name] = stages.get(name, 0.) + elapsed
             return elapsed
         return 0.
 
+    def covariance_on_device(entry, device, *, identity=False):
+        if entry is None or not entry.get("count", 0):
+            return torch.eye(cols, device=device) if identity else None
+        started = stage_start()
+        matrix = entry["covariance"].to(device=device, dtype=torch.float32)
+        stage_end("covariance_transfer_seconds", started)
+        return matrix
+
+    def spectrum_values(matrix, name):
+        started = stage_start()
+        values = torch.linalg.svdvals(matrix.float())
+        svd_counts[f"{name}_spectrum_svd_calls"] += 1
+        stage_end("ordinary_svd_seconds" if name == "ordinary" else "activation_spectrum_seconds", started)
+        return values
+
+    @contextmanager
+    def transfer_timing():
+        started = stage_start()
+        try:
+            yield
+        finally:
+            stage_end("weight_transfer_seconds", started)
+
+    if residency is not None:
+        residency.start(transfer_timing)
     for key, attr in PROJECTIONS.items():
         if progress is not None:
             progress(layer, key, -1, n_experts // k)
@@ -650,15 +686,19 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         has_meta = any(weight.is_meta for weight in weights)
         rows, cols = weights[0].shape
         bank = bank_for(banks, cols, config["qjl_d_factor"], config["projection_seed"])
-        device = execution_device if has_meta else weights[0].device
+        staged = has_meta or residency is not None
+        device = execution_device if staged else weights[0].device
+        if residency is not None:
+            residency.begin_projection(key)
         g = bank.get(cols, device)
         if shared_g32 is None or shared_g32.device != g.device:
             shared_g32 = g.float()
         g32 = shared_g32
-        if has_meta:
+        if staged:
             signs = []
             for expert_id in range(n_experts):
-                weight = materialize_expert_weight(block, layer, expert_id, key, config, device)
+                weight = (residency.weight(key, expert_id) if residency is not None else
+                          materialize_expert_weight(block, layer, expert_id, key, config, device))
                 signs.append(_weight_signs(weight, g, config["row_chunk"]).cpu())
                 del weight
         else:
@@ -683,12 +723,18 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         for rank in ranks:
             factor["E"][rank]["projections"][key] = {}
         for group_id, members in enumerate(groups):
+            profile_group = (key, group_id) if loco_analysis and profile is not None else None
+            initial_svd_counts = dict(svd_counts) if profile_group is not None else None
             started = time.perf_counter()
+            first_record = len(records)
             entries = ([] if gpa_only and config.get("gpa_objective", "weight") == "weight" else
                        [calibration["experts"].get(i, {}).get(key) for i in members])
-            w = ([materialize_expert_weight(block, layer, i, key, config, device).float()
-                  for i in members] if has_meta else [weights[i].float() for i in members])
-            members_sign = ([signs[i].to(device) for i in members] if has_meta else
+            if residency is not None:
+                w = residency.group(key, members)
+            else:
+                w = ([materialize_expert_weight(block, layer, i, key, config, device).float()
+                      for i in members] if has_meta else [weights[i].float() for i in members])
+            members_sign = ([signs[i].to(device) for i in members] if staged else
                             [signs[i] for i in members])
             rotation = [None] * len(members)
             align_metrics = {}
@@ -700,25 +746,23 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 align_metrics.update(similarity_metrics(w, members_sign, "after"))
             if is_loco_alignment:
                 fit_started = time.perf_counter()
-                fit, hit = loco.fit_group(w, members, config, layer, key)
+                fit, hit = loco.fit_group(w, members, config, layer, key, device=device,
+                                          execution=residency.solver if residency is not None else None)
                 align_metrics.update(loco.fitting_metrics(fit, hit, config["loco"]["rotation_rank"], fit_started))
                 if alignment_history is not None:
                     alignment_history[f"{layer}/{key}/{group_id}"] = fit["history"]
                 individual_alignment = [fit["diagnostics"].get(i, {}) for i in members]
                 original_w = w
-                original_c = [(entry["covariance"].to(g.device).float() if entry is not None and
-                               entry.get("count", 0) else torch.eye(cols, device=g.device))
-                              for entry in entries]
-                original_held_c = [(entry["covariance"].to(g.device).float() if entry is not None and
-                                    entry.get("count", 0) else None)
-                                   for entry in (heldout["experts"].get(i, {}).get(key) if heldout else None
-                                                 for i in members)]
+                original_c = [covariance_on_device(entry, g.device, identity=True) for entry in entries]
+                original_held_c = [covariance_on_device(heldout["experts"].get(i, {}).get(key) if heldout else None,
+                                                        g.device) for i in members]
                 stored = fit["rotations"]
-                rotation = [prepare_loco(stored[i], g.device) if i in stored else None for i in members]
+                rotation, rotated = fit["workspace"]
                 for part in parts_e.values():
                     part["rotations"].update(stored)
                 align_metrics.update(similarity_metrics(w, members_sign, "before"))
-                w = [rotate_rows(wi, qi) for wi, qi in zip(w, rotation, strict=True)]
+                w = rotated
+                del rotated
                 members_sign = [_weight_signs(wi, g, config["row_chunk"]) for wi in w]
                 align_metrics.update(similarity_metrics(w, members_sign, "after"))
                 del fit, stored
@@ -919,8 +963,12 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             covariance_items = []
             item = c_i = cg_i = roots_i = None
             for local, (expert_id, entry) in enumerate(zip(members, entries)):
+                same_input = key in ("gate", "up") and rotation[local] is None
+                if is_loco_alignment and same_input:
+                    inputs = calibration["experts"].get(expert_id, {})
+                    same_input = inputs.get("gate") is inputs.get("up")
                 cached_item = (shared_input_cache.get(expert_id)
-                               if not alignment and key in ("gate", "up") else None)
+                               if same_input and (is_loco_alignment or not alignment) else None)
                 item = (_input_item_to_device(cached_item, g.device)
                         if cached_item is not None else None)
                 if item is None:
@@ -943,6 +991,11 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         # Up reuses Gate's FP32 geometry without retaining every
                         # expert's covariance workspace on the GPU.
                         shared_input_cache[expert_id] = _input_item_to_device(item, "cpu")
+                    elif is_loco_alignment and same_input and key == "gate":
+                        geometry_bytes = sum(t.nbytes for t in (c_i, cg_i, *roots_i, item["projected_energy"]))
+                        if loco_input_cache_bytes + geometry_bytes <= loco_input_cache_limit:
+                            shared_input_cache[expert_id] = _input_item_to_device(item, "cpu")
+                            loco_input_cache_bytes += geometry_bytes
                 covariance_items.append(item)
             c = [item["covariance"] for item in covariance_items]
             roots = [item["roots"] for item in covariance_items]
@@ -982,7 +1035,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             code = ({"A": majority, "B": aware} if not only_e else {"B": aware})
             scales = {}
             unscaled_by_case = {case: unscaled_base(
-                bits, g, qjl_correction=not (only_e and case == "B"))
+                bits, g32, qjl_correction=not (only_e and case == "B"))
                 for case, bits in code.items()}
             for case in code:
                 unscaled = unscaled_by_case[case]
@@ -1001,7 +1054,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     e_scales, e_base, e_residual = (scales["B"], base_approx["B"],
                                                      residual["B"])
                 else:
-                    e_unscaled = unscaled_base(aware, g, qjl_correction=False)
+                    e_unscaled = unscaled_base(aware, g32, qjl_correction=False)
                     e_scales = [optimized_scale(wi, e_unscaled, ci)
                                 for wi, ci in zip(w, c)]
                     e_base = [si[:, None] * e_unscaled for si in e_scales]
@@ -1069,11 +1122,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                     "loss_after": None, **extra})
                     parts_e[0]["group_id"][expert_id] = group_id
                 group_seconds = time.perf_counter() - started
-                for row in records:
-                    if row["layer"] == layer and row["projection"] == key and row["group"] == group_id:
-                        row["group_compression_seconds"] = group_seconds
-                        row.update(align_metrics)
-                        row.update(individual_alignment[members.index(row["expert"])])
+                for row in records[first_record:]:
+                    row["group_compression_seconds"] = group_seconds
+                    row.update(align_metrics)
+                    row.update(individual_alignment[members.index(row["expert"])])
                 if progress is not None:
                     progress(layer, key, group_id, len(groups))
                 if has_meta:
@@ -1104,6 +1156,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         seed=_svd_seed(config, layer, key, expert_id, case, max_rank),
                         return_source_energy=True)
                     stage_end(f"svd_{case}_seconds", svd_started)
+                    svd_counts["initial_svd_calls"] += int(max_rank > 0)
                     f[case].append((u, v))
                     source_energies[(case, local)] = float(spectrum_energy)
                     if full_diagnostics and not only_e:
@@ -1177,6 +1230,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         seed=_svd_seed(config, layer, key, expert_id, "D", max_rank),
                         return_source_energy=True)
                     stage_end("svd_D_for_E_seconds", svd_started)
+                    svd_counts["initial_svd_calls"] += int(max_rank > 0)
                     e_factors.append((u, v))
                     e_singular[local] = singular
                     e_source_energies[local] = float(spectrum_energy)
@@ -1186,12 +1240,23 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                              projected_covariances=cg, projected_energies=p)
                             if config["refine_sweeps"] else None)
                 stage_end("refinement_geometry_seconds", geometry_started)
-                initial_spectral = [{} for _ in members]
-                if loco_analysis and spectrum_mode != "none":
+                initial_metrics, initial_values = {}, {}
+                # Retain only this group's small singular vectors and the last
+                # candidate's code/scales. Large residual matrices are transient.
+                previous_code = previous_scales = None
+                previous_factors, previous_values = {}, {}
+                if loco_spectra_selected:
                     for local, expert_id in enumerate(members):
-                        initial_spectral[local] = _loco_spectra(spectra, f"{key}_{expert_id}_initial",
-                            e_residual[local], roots[local][0], e_singular[local], e_source_energies[local],
+                        residual_matrix = e_residual[local]
+                        ordinary = spectrum_values(residual_matrix, "ordinary")
+                        weighted = e_singular[local]
+                        if not weighted.numel():
+                            weighted = spectrum_values(residual_matrix @ roots[local][0], "activation")
+                        initial_values[local] = ordinary, weighted
+                        initial_metrics[local] = _loco_spectra(spectra, f"{key}_{expert_id}_initial",
+                            residual_matrix, ordinary, weighted, e_source_energies[local],
                             w[local], denominators[local], "loco_initial")
+                    del residual_matrix
                 for rank in ranks:
                     d_factors = [(u[:, :rank], v[:rank]) for u, v in e_factors]
                     refined_cache_path = None
@@ -1243,7 +1308,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         refinement = cached_refinement["metrics"]
                         refine_wall_seconds = 0.
                     reoptimization_started = stage_start()
-                    unscaled = unscaled_base(refined_code, g, qjl_correction=False)
+                    unscaled = unscaled_base(refined_code, g32, qjl_correction=False)
                     refined_scale = ([optimized_scale(wi - ui.float() @ vi.float(), unscaled, ci)
                                       for wi, ci, (ui, vi) in zip(w, c, d_factors)]
                                      if cached_refinement is None else
@@ -1256,16 +1321,35 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                     "metrics": refinement}, temporary)
                         os.replace(temporary, refined_cache_path)
                     proposal = []
+                    same_initial_code = loco_analysis and torch.equal(refined_code, aware)
+                    same_previous_code = (loco_analysis and previous_code is not None
+                                          and torch.equal(refined_code, previous_code))
+                    same_initial, same_previous, candidate_factors = {}, {}, {}
                     for local, expert_id in enumerate(members):
+                        same_initial[local] = same_initial_code and torch.equal(refined_scale[local], e_scales[local])
+                        same_previous[local] = same_previous_code and torch.equal(refined_scale[local], previous_scales[local])
                         ri = w[local] - refined_scale[local][:, None] * unscaled
-                        svd_started = stage_start()
-                        u, v, singular, energy, source_energy = svd_factors(ri, rank, c[local],
-                            config["ridge"], config["svd_method"],
-                            oversample=config.get("svd_oversample", 16),
-                            roots=roots[local], niter=config.get("svd_niter", 2),
-                            seed=_svd_seed(config, layer, key, expert_id, "E", rank),
-                            return_source_energy=True)
-                        stage_end("svd_E_seconds", svd_started)
+                        if reuse_exact and rank and same_initial[local]:
+                            u, v = e_factors[local]
+                            singular, source_energy = e_singular[local], e_source_energies[local]
+                        elif reuse_exact and rank and same_previous[local] and local in previous_factors:
+                            u, v, singular, source_energy = previous_factors[local]
+                        else:
+                            svd_started = stage_start()
+                            fit_rank = max_rank if reuse_exact and rank else rank
+                            u, v, singular, _, source_energy = svd_factors(ri, fit_rank, c[local],
+                                config["ridge"], config["svd_method"],
+                                oversample=config.get("svd_oversample", 16),
+                                roots=roots[local], niter=config.get("svd_niter", 2),
+                                seed=_svd_seed(config, layer, key, expert_id, "E", rank),
+                                return_source_energy=True)
+                            svd_counts["refined_svd_calls"] += int(rank > 0)
+                            stage_end("svd_E_seconds", svd_started)
+                        source_energy = float(source_energy)
+                        if reuse_exact and rank:
+                            candidate_factors[local] = (u, v, singular, source_energy)
+                        u, v = u[:, :rank], v[:rank]
+                        energy = float(singular[:rank].square().sum() / max(source_energy, 1e-30))
                         before = cached_activation_loss(w[local], e_base[local] +
                             d_factors[local][0].float() @ d_factors[local][1].float(), c[local], denominators[local])
                         after = cached_activation_loss(w[local], refined_scale[local][:, None] * unscaled +
@@ -1275,6 +1359,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     stage_end("residual_reoptimization_seconds", reoptimization_started)
                     rollback = sum(item[4] for item in proposal) > sum(item[3] for item in proposal) + 1e-8
                     parts_e[rank]["sketches"][group_id] = pack_signs(aware if rollback else refined_code).cpu()
+                    candidate_values = {}
                     for local, expert_id in enumerate(members):
                         u, v, energy, before, after, singular, source_energy = proposal[local]
                         if rollback:
@@ -1305,8 +1390,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         factor["E"][rank]["projections"][key][expert_id] = (
                             {"u": u.to("cpu", copy=True, memory_format=torch.contiguous_format),
                              "v": v.to("cpu", copy=True, memory_format=torch.contiguous_format)}
-                            if is_loco_alignment and rollback else {"u": u.cpu(), "v": v.cpu()})
-                        if spectrum_mode != "none":
+                            if is_loco_alignment else {"u": u.cpu(), "v": v.cpu()})
+                        if loco_spectra_selected or (not loco_analysis and spectrum_mode != "none"):
                             spectra[f"{key}_{expert_id}_E_r{rank}"] = singular.cpu().numpy()
                         approximation = final_base + u.float() @ v.float()
                         metric_w = original_w[local] if offline_gpa else w[local]
@@ -1325,16 +1410,32 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                          members_sign[local] == (aware if rollback else refined_code)
                                          ).float().mean())}
                             if full_diagnostics and not offline_gpa:
-                                ordinary_started = stage_start()
-                                ordinary_residual = w[local] - final_base
-                                ordinary = torch.linalg.svdvals(ordinary_residual.float())
-                                stage_end("ordinary_svd_seconds", ordinary_started)
+                                extra.update(original_space_metrics(original_w[local], approximation,
+                                    rotation[local], original_c[local], original_held_c[local]))
+                        if (alignment and full_diagnostics and not offline_gpa
+                                and (not loco_analysis or loco_spectra_selected)) or loco_spectra_selected:
+                            ordinary_residual = w[local] - final_base
+                            if loco_spectra_selected and (rollback or same_initial[local]):
+                                ordinary, weighted = initial_values[local]
+                            elif loco_spectra_selected and same_previous[local] and local in previous_values:
+                                ordinary, weighted = previous_values[local]
+                            else:
+                                ordinary = spectrum_values(ordinary_residual, "ordinary")
+                                weighted = None
+                            if alignment and full_diagnostics and not offline_gpa:
                                 ordinary_energy = float(ordinary_residual.square().sum())
                                 spectra[f"{key}_{expert_id}_E_r{rank}_ordinary"] = ordinary.cpu().numpy()
                                 extra.update(spectrum_retention(ordinary, ordinary_energy, "ordinary_svd"))
                                 extra["ordinary_spectrum_source_energy"] = ordinary_energy
-                                extra.update(original_space_metrics(original_w[local], approximation,
-                                    rotation[local], original_c[local], original_held_c[local]))
+                            if loco_spectra_selected and not rollback:
+                                if singular.numel():
+                                    weighted = singular
+                                elif weighted is None or (not reuse_exact and weighted.numel() < min(ordinary_residual.shape)):
+                                    weighted = spectrum_values(ordinary_residual @ roots[local][0], "activation")
+                                candidate_values[local] = ordinary, weighted
+                                extra.update(_loco_spectra(spectra, f"{key}_{expert_id}_refined_r{rank}",
+                                    ordinary_residual, ordinary, weighted, source_energy,
+                                    w[local], denominators[local], "loco_refined"))
                         if offline_gpa and compare_spectra:
                             compared = (
                                 ("aligned_residual", w[local] - final_base, c[local],
@@ -1414,15 +1515,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                 loco_refine_rollback_count=int(rollback),
                                 loco_bit_refine_rollback_count=int(refinement.get("refinement_objective_rollback", False)),
                                 loco_committed_flips=0 if rollback else refinement["accepted_flips"],
-                                **initial_spectral[local])
-                            if spectrum_mode != "none":
-                                if rollback:
-                                    extra.update({k.replace("loco_initial", "loco_refined"): value
-                                                  for k, value in initial_spectral[local].items()})
-                                else:
-                                    extra.update(_loco_spectra(spectra, f"{key}_{expert_id}_refined_r{rank}",
-                                        residual_error, roots[local][0], singular, source_energy,
-                                        w[local], denominators[local], "loco_refined"))
+                                **initial_metrics.get(local, {}))
+                            if loco_spectra_selected and rollback:
+                                extra.update({k.replace("loco_initial", "loco_refined"): value
+                                              for k, value in initial_metrics[local].items()})
                         records.append({"layer": layer, "projection": key, "expert": expert_id,
                                         "group": group_id, "case": "E", "rank": rank,
                                         "pre_bundle_bit_agreement": pair_agreement,
@@ -1440,7 +1536,8 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "activation_svd_absolute_tail_error_fro": math.sqrt(
                                             max(0., source_energy * (1. - energy))),
                                         "spectrum_file": (f"spectrum_layer_{layer}.npz:{key}_{expert_id}_E_r{rank}"
-                                                          if spectrum_mode != "none" else None),
+                                                          if loco_spectra_selected or
+                                                          (not loco_analysis and spectrum_mode != "none") else None),
                                         "spectrum_source_energy": source_energy,
                                         "spectrum_is_estimate": config["svd_method"] == "randomized",
                                         "activation_loss": (cached_activation_loss(metric_w, approximation,
@@ -1455,6 +1552,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                         "accepted_flip_ratio": refinement["accepted_flips"] / (rows * bank.d),
                                         "refinement_wall_seconds": refine_wall_seconds,
                                         **refinement, **extra})
+                    previous_code, previous_scales = refined_code, refined_scale
+                    previous_factors, previous_values = candidate_factors, candidate_values
+                del previous_code, previous_scales, previous_factors, previous_values
+                del candidate_factors, candidate_values
             for local, expert_id in enumerate(members):
                 for case in parts:
                     parts[case]["scales"][expert_id] = scales[case][local].cpu()
@@ -1480,12 +1581,16 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                 for part in parts_e.values():
                     part["group_id"][expert_id] = group_id
             group_seconds = time.perf_counter() - started
-            for row in records:
-                if row["layer"] == layer and row["projection"] == key and row["group"] == group_id:
-                    row["group_compression_seconds"] = group_seconds
-                    if alignment or only_e:
-                        row.update(align_metrics)
-                        row.update(individual_alignment[members.index(row["expert"])])
+            for row in records[first_record:]:
+                row["group_compression_seconds"] = group_seconds
+                if residency is not None:
+                    row.update(residency.metrics())
+                if initial_svd_counts is not None:
+                    row.update({f"loco_group_{name}": count - initial_svd_counts[name]
+                                for name, count in svd_counts.items()})
+                if alignment or only_e:
+                    row.update(align_metrics)
+                    row.update(individual_alignment[members.index(row["expert"])])
             if progress is not None:
                 progress(layer, key, group_id, len(groups))
             if has_meta or not alignment or is_loco_alignment:
@@ -1499,12 +1604,16 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                     del e_base, e_residual, e_scales, e_factors, d_factors, proposal
                     del geometry, refined_code, refined_scale, ri, approximation
                     del final_base, original_error, deployed_base, deployed_approximation
+                    del initial_values, initial_metrics
                 if offline_gpa:
                     del original_roots, roots_on_device
+        profile_group = None
         for case in parts:
             base[case]["projections"][key] = parts[case]
         for rank in ranks:
             refined[rank]["projections"][key] = parts_e[rank]
+        if residency is not None:
+            residency.end_projection(key)
         del weights, signs, packed
     for row in records:
         row["activation_relative_l2_error"] = math.sqrt(max(0., row["activation_loss"]))
@@ -1513,12 +1622,21 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                                              if heldout_loss is not None else None)
     if loco_analysis and heldout and heldout.get("loco_probes"):
         _loco_heldout_ffn(block, layer, config, banks, refined, factor, heldout["loco_probes"],
-                          records, g.device)
+                          records, g.device, residency)
     if pending_events:
-        torch.cuda.synchronize()
-        for name, started, ended in pending_events:
-            profile[name] = profile.get(name, 0.) + started.elapsed_time(ended) / 1000.
+        pending_events[-1][2].synchronize()
+        for name, started, ended, group in pending_events:
+            elapsed = started.elapsed_time(ended) / 1000.
+            profile[name] = profile.get(name, 0.) + elapsed
+            if group is not None:
+                stages = group_profile.setdefault(group, {})
+                stages[name] = stages.get(name, 0.) + elapsed
+    if group_profile:
+        for row in records:
+            row.update({f"loco_group_{name}": value
+                        for name, value in group_profile.get((row["projection"], row["group"]), {}).items()})
     if profile is not None:
+        profile.update(svd_counts)
         profile["activation_aware_residual_svd_seconds"] = (
             profile.get("svd_D_seconds", 0.) + profile.get("svd_D_for_E_seconds", 0.) +
             profile.get("svd_E_seconds", 0.) + profile.get("offline_original_svd_seconds", 0.))

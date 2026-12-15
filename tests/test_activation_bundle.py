@@ -766,3 +766,143 @@ def test_reference_triton_parity(encoded):
     expected = reference.model.layers[0].mlp(x)[0]
     actual = accelerated.model.layers[0].mlp(x)[0]
     assert torch.allclose(actual.float(), expected.float(), atol=.08, rtol=.08)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_loco_runtime_cache_tracks_factor_updates_and_reload(device, monkeypatch):
+    from rescode.qjl import activation_loco as loco
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    original_prepare = loco.prepare_loco
+    prepared = []
+
+    def prepare(*args, **kwargs):
+        prepared.append(1)
+        return original_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(loco, "prepare_loco", prepare)
+    stored = {key: (torch.randn(8, 2) * .2).bfloat16() for key in ("loco_u", "loco_v")}
+    rotation = loco.LocoInputRotation(stored).to(device)
+    x = torch.randn(4, 8, device=device)
+    with torch.inference_mode():
+        first = rotation(x)
+        torch.testing.assert_close(rotation(x), first, rtol=0, atol=0)
+    assert len(prepared) == 1 and len(rotation.runtime_tensors()) == 3
+    # A runtime built during inference can also be used by autograd.
+    rotation(x.clone().requires_grad_(True)).sum().backward()
+    assert len(prepared) == 1
+    state = {key: value.clone() for key, value in rotation.state_dict().items()}
+    assert set(state) == {"u", "v"}
+    rotation.u.zero_()
+    assert not torch.equal(rotation(x), first)
+    assert len(prepared) == 2
+    rotation.load_state_dict(state)
+    assert not rotation.runtime_tensors()
+    torch.testing.assert_close(rotation(x), first, rtol=0, atol=0)
+    rotation.float()
+    assert not rotation.runtime_tensors()
+    torch.testing.assert_close(rotation(x), first, rtol=0, atol=0)
+    rotation(x.bfloat16())
+    assert len(prepared) == 5
+    if device == "cuda":
+        rotation.cpu()
+        assert not rotation.runtime_tensors()
+        torch.testing.assert_close(rotation(x.cpu()), first.cpu(), atol=1e-6, rtol=1e-6)
+
+
+def test_loco_spectrum_and_initial_svd_reuse(monkeypatch):
+    from rescode.qjl import activation_bundle_model as bundle
+    from rescode.qjl import activation_loco as loco
+
+    block = TinyModel().model.layers[0].mlp
+    cfg = {**config(("E",)), "rank": 3, "ranks": [0, 2, 3], "alignment": "loco",
+           "loco": loco.identity({**loco.OPTIONS, "rotation_rank": 4, "outer_iters": 2, "inner_steps": 2}, .94),
+           "spectrum_analysis": "sampled", "spectrum_layers": [0]}
+    # A fixed code and scale ensure that each candidate has the same residual,
+    # so only the initial exact factorization/spectrum should run.
+    monkeypatch.setattr(bundle, "optimized_scale", lambda w, *_: w.new_ones(len(w)))
+    counts = dict(fits=0, roots=0)
+    original_fit, original_roots = loco.fit_loco_gpa, bundle.regularized_roots
+
+    def fit(*args, **kwargs):
+        counts["fits"] += 1
+        return original_fit(*args, **kwargs)
+
+    def roots(*args, **kwargs):
+        counts["roots"] += 1
+        return original_roots(*args, **kwargs)
+
+    monkeypatch.setattr(loco, "fit_loco_gpa", fit)
+    monkeypatch.setattr(bundle, "regularized_roots", roots)
+    cfg["refine_sweeps"] = 0
+    profile = {}
+    _, _, _, rows, spectra = compress_layer(block, 0, calibration(), cfg, {}, profile=profile)
+    assert counts["fits"] == 9 and 9 < counts["roots"] <= 18
+    assert profile["initial_svd_calls"] == profile["ordinary_spectrum_svd_calls"] == 18
+    assert profile["refined_svd_calls"] == profile["activation_spectrum_svd_calls"] == 0
+    assert "gate_0_initial_ordinary" in spectra and "gate_0_E_r3_ordinary" in spectra
+    assert any(key.startswith("loco_refined_activation_") for row in rows for key in row)
+
+    for layer, mode in ((1, "sampled"), (0, "none")):
+        stats = {}
+        _, _, _, rows, spectra = compress_layer(block, layer, calibration(), {**cfg, "spectrum_analysis": mode},
+                                                {}, profile=stats)
+        assert not spectra
+        assert stats["ordinary_spectrum_svd_calls"] == stats["activation_spectrum_svd_calls"] == 0
+        assert not any(key.startswith("loco_initial_ordinary_") for row in rows for key in row)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_loco_layer_oom_retries_use_cuda_and_clean_group_state(monkeypatch, tmp_path):
+    from rescode.qjl import activation_loco as loco
+
+    block = TinyModel().model.layers[0].mlp
+    args = runner.arguments(["--mode", "compress", "--alignment", "loco", "--cases", "E",
+                             "--device", "cuda", "--output-dir", str(tmp_path), "--profile"])
+    cfg = {**config(("E",)), "alignment": "loco", "diagnostics": "minimal",
+           "loco": loco.identity({**loco.OPTIONS, "rotation_rank": 4, "outer_iters": 2, "inner_steps": 2}, .94)}
+    cov, calls, history, banks = calibration(), [], {}, {}
+    original = runner.compress_layer
+
+    def attempt(*values, **kwargs):
+        residence = kwargs["residency"]
+        calls.append(residence.mode)
+        assert residence.device.type == "cuda" and next(block.parameters()).device.type == "cpu"
+        if len(calls) == 1:
+            history["discarded"] = True
+            banks["discarded"] = object()
+            raise torch.cuda.OutOfMemoryError("injected CUDA out of memory")
+        assert "discarded" not in history and "discarded" not in banks
+        return original(*values, **kwargs)
+
+    monkeypatch.setattr(runner, "compress_layer", attempt)
+    with runner.tqdm(disable=True) as bar:
+        out, stats, meta = runner._compress_loco_layer(block, 0, cov, cfg, banks, cov, args,
+                                                       bar, None, history, None)
+    assert calls == ["layer", "projection"]
+    assert meta["loco_layer_oom_retries"] == 1 and stats["initial_svd_calls"] == 18
+    assert {row["loco_solver_execution_device"] for row in out[3]} <= {"cuda", "cuda:0"}
+    assert all(row["loco_solver_execution_device"].startswith("cuda") for row in out[3])
+    assert all(p.device.type == "cpu" for p in block.parameters())
+
+
+def test_sweep_passes_memory_options_to_each_phase(tmp_path, monkeypatch):
+    import subprocess
+
+    commands = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_: commands.append(cmd))
+    monkeypatch.setattr(runner, "ensure_model_snapshot", lambda path: path)
+    monkeypatch.setattr(runner, "model_spec_from_path", lambda _: {"num_layers": 1, "num_experts": 4})
+    monkeypatch.setattr(runner, "cache_complete", lambda *_: False)
+    monkeypatch.setattr(runner, "completed_eval_matches", lambda *_: False)
+    memory = {"--calibration-device": "cuda", "--device": "cpu", "--hidden-cache": "disk",
+              "--loco-layer-residency": "cpu", "--loco-memory-mode": "staged",
+              "--loco-expert-chunk-size": "2", "--gpu-memory-fraction": "0.9"}
+    argv = ["--mode", "sweep", "--output-dir", str(tmp_path / "out"), "--model-path", str(tmp_path),
+            "--calibration-jsonl", str(tmp_path / "cal.jsonl"), "--heldout-jsonl", str(tmp_path / "held.jsonl"),
+            "--alignment", "loco", "--cases", "E", "--rank", "2", "--group-size", "4", "--resume"]
+    runner.main(argv + [arg for item in memory.items() for arg in item])
+    assert [cmd[cmd.index("--mode") + 1] for cmd in commands] == ["calibrate", "compress", "eval", "report"]
+    assert all(cmd[cmd.index(flag) + 1] == value for cmd in commands for flag, value in memory.items())
+    assert all("--resume" in cmd for cmd in commands)

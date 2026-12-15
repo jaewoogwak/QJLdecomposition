@@ -256,9 +256,67 @@ def test_olmoe_cache_identity_and_default_paths(tmp_path):
     args.model_spec = validate_model(model)
     args.cache_dir.mkdir()
     runner.atomic_json(args.cache_dir / "calibration_manifest.json", runner._cache_source(args, [0]))
-    torch.save({"experts": {}}, args.cache_dir / "calibration_layer_0.pt")
-    torch.save({"experts": {}}, args.cache_dir / "heldout_layer_0.pt")
+    collect_layerwise(model.model, {split: [tiny_batch()] for split in ("calibration", "heldout")},
+                      [0], args.cache_dir, hidden_cache="cpu", progress=lambda *a, **kw: None)
+    assert runner.cache_complete(args, [0])
+    split = args.cache_dir / "heldout_layer_0.pt"
+    split.write_bytes(b"incomplete archive")
+    assert not runner.cache_complete(args, [0])
+    collect_layerwise(model.model, {"heldout": [tiny_batch()]}, [0], args.cache_dir,
+                      hidden_cache="cpu", resume=True, progress=lambda *a, **kw: None)
     assert runner.cache_complete(args, [0])
     args.model_spec = {**args.model_spec, "num_experts": 8}
     with pytest.raises(ValueError, match="architecture"):
         runner.cache_complete(args, [0])
+
+
+@pytest.mark.parametrize("kind", ["qwen2_moe", "olmoe"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_staged_cuda_matches_resident_calibration_and_releases_layers(kind, tmp_path):
+    import weakref
+    from rescode.qjl import activation_calibration as calibration
+
+    torch.manual_seed(103)
+    model = tiny_model(kind).bfloat16()
+    resident = copy.deepcopy(model).cuda()
+    batches = {split: [tiny_batch()] for split in ("calibration", "heldout")}
+    paths = {name: {i: tmp_path / name / f"probes_{i}.pt" for i in (0, 1)}
+             for name in ("before", "after")}
+    collect_layerwise(resident.model, batches, [0, 1], tmp_path / "before", hidden_cache="cpu",
+                      probe_paths=paths["before"], progress=lambda *a, **kw: None)
+    del resident
+    seen = []
+
+    def track(block, layer, **options):
+        assert next(block.parameters()).is_cuda
+        if layer and seen[-1][0] != layer:
+            assert seen[-1][1]() is None
+        collector = calibration.RoutedLayerCovariance(block, **options)
+        seen.append((layer, weakref.ref(block), weakref.ref(collector)))
+        if len(seen) >= 2:
+            assert seen[-2][2]() is None
+        return collector
+
+    collect_layerwise(model.model, batches, [0, 1], tmp_path / "after", hidden_cache="disk",
+                      layer_device="cuda", probe_paths=paths["after"], collector_factory=track,
+                      progress=lambda *a, **kw: None)
+    assert all(p.device.type == "cpu" for p in model.parameters())
+    for cal, held in zip(seen[::2], seen[1::2], strict=True):
+        assert cal[0] == held[0]
+        assert cal[1] == held[1]  # one staged block per layer
+    assert all(block() is None and collector() is None for _, block, collector in seen)
+    for split in batches:
+        for layer in (0, 1):
+            a, b = (torch.load(tmp_path / mode / f"{split}_layer_{layer}.pt", weights_only=True)
+                    for mode in paths)
+            assert a["routed_counts"] == b["routed_counts"]
+            for i in a["experts"]:
+                assert b["experts"][i]["gate"] is b["experts"][i]["up"]
+                for key in ("gate", "down"):
+                    torch.testing.assert_close(a["experts"][i][key]["covariance"],
+                                               b["experts"][i][key]["covariance"], atol=0, rtol=0)
+            if split == "heldout":
+                a, b = (torch.load(paths[mode][layer], weights_only=True)["probes"] for mode in paths)
+                assert set(a) == set(b)
+                for i in a:
+                    torch.testing.assert_close(a[i], b[i], atol=0, rtol=0)
