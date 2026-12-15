@@ -6,6 +6,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from .base_bundle_model import BundledBaseExpert
 from .activation_butterfly import ButterflyRotation, apply_butterfly
+from .activation_loco import LocoInputRotation
+from .loco.loco_rotation import LocoRuntime, apply_loco, is_loco, prepare_loco
 from .gpa_solvers import choose_svd_driver, polar_factor, svd_polar
 
 ALIGNMENT_MAX_ITERATIONS = 20
@@ -42,6 +44,10 @@ def rotate_covariance(c, q):
 def rotate_rows(x, rotation, inverse=False):
     if rotation is None:
         return x
+    if is_loco(rotation):
+        rotation = prepare_loco(rotation, x.device)
+    if isinstance(rotation, LocoRuntime):
+        return apply_loco(x.float(), rotation, transpose=inverse)
     if isinstance(rotation, dict):
         if rotation.get("type") != "butterfly":
             raise ValueError("unknown alignment rotation format")
@@ -519,10 +525,14 @@ class AlignedBundledBaseExpert(BundledBaseExpert):
     """Both base and residual factors are in aligned coordinates."""
     def __init__(self, bases, corrections, backend, rotations):
         super().__init__(bases, corrections, backend)
-        self.rotations = nn.ModuleDict({
-            key: (ButterflyRotation(value["angles"], bases[key].input_dim)
-                  if isinstance(value, dict) else BlockRotation(value))
-            for key, value in rotations.items()})
+        self.rotations = nn.ModuleDict()
+        for key, rotation in rotations.items():
+            if is_loco(rotation):
+                self.rotations[key] = LocoInputRotation(rotation)
+            elif isinstance(rotation, dict):
+                self.rotations[key] = ButterflyRotation(rotation["angles"], bases[key].input_dim)
+            else:
+                self.rotations[key] = BlockRotation(rotation)
 
     def _projection(self, key, x, z=None):
         if key in self.rotations:

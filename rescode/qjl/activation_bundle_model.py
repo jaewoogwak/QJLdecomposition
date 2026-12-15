@@ -26,6 +26,8 @@ from .activation_alignment import (AlignedBundledBaseExpert, block_gpa,
                                    rotation_metrics, original_space_metrics,
                                    spectrum_retention, gpa_center_metrics)
 from .activation_butterfly import (fit_joint_butterfly, butterfly_diagnostics)
+from . import activation_loco as loco
+from .loco.loco_rotation import prepare_loco, rotation_storage_bytes
 from .base_bundle_model import BundledBaseExpert, LowRankCorrection
 from .codebook_model import bank_for
 from .core import PackedResidual, pack_signs, unpack_signs
@@ -446,6 +448,60 @@ def _full_spectrum_metrics(singular, source_energy, prefix):
     return result
 
 
+def _loco_spectra(spectra, key, residual, root, singular, residual_activation_energy,
+                  weight, activation_energy, prefix):
+    ordinary = torch.linalg.svdvals(residual.float())
+    if not singular.numel():
+        singular = torch.linalg.svdvals(residual.float() @ root)
+    spectra[f"{key}_ordinary"] = ordinary.cpu().numpy()
+    spectra[f"{key}_activation"] = singular.cpu().numpy()
+    return {
+        **loco.residual_spectrum(ordinary, residual.square().sum(), weight.square().sum(), f"{prefix}_ordinary"),
+        **loco.residual_spectrum(singular, residual_activation_energy, activation_energy, f"{prefix}_activation",
+                                 complete=singular.numel() == min(residual.shape)),
+    }
+
+
+def _loco_heldout_ffn(block, layer, config, banks, refined, factors, probes, records, device):
+    """Compare actual routed held-out inputs without storing reconstructed weights."""
+    indexed = {(r["projection"], r["expert"], r["rank"]): r for r in records if r["case"] == "E"}
+    first = next(iter(refined.values()))["projections"]
+    for expert, x in probes.items():
+        if x is None or not len(x):
+            continue
+        x = x.to(device, torch.float32)
+        originals, runtime, projections = {}, {}, {}
+        for key in KEYS:
+            originals[key] = materialize_expert_weight(block, layer, expert, key, config, device).float()
+            part = first[key]
+            factor = part.get("rotations", {}).get(expert)
+            runtime[key] = prepare_loco(factor, device) if factor is not None else None
+            width = part["shape"][1]
+            projections[key] = bank_for(banks, width, config["qjl_d_factor"], config["projection_seed"]).get(width, device)
+        reference = (torch.nn.functional.silu(x @ originals["gate"].T) * (x @ originals["up"].T)) @ originals["down"].T
+        for rank, state in refined.items():
+            approximations = {}
+            for key, part in state["projections"].items():
+                gid = part["group_id"][expert]
+                code = unpack_signs(part["sketches"][gid].to(device), part["d"])
+                base = part["scales"][expert].to(device)[:, None] * unscaled_base(
+                    code, projections[key], qjl_correction=False)
+                uv = factors["E"][rank]["projections"][key][expert]
+                approximations[key] = (base, uv["u"].to(device).float(), uv["v"].to(device).float())
+
+            def project(key, value, residual):
+                base, u, v = approximations[key]
+                rotated = rotate_rows(value, runtime[key])
+                return rotated @ base.T + (rotated @ v.T @ u.T if residual and u.shape[1] else 0)
+
+            for include_residual, label in ((False, "base"), (True, "final")):
+                inner = torch.nn.functional.silu(project("gate", x, include_residual)) * project("up", x, include_residual)
+                output = project("down", inner, include_residual)
+                row = indexed["down", expert, rank]
+                row[f"loco_{label}_heldout_ffn_relative_l2"] = loco.relative_l2(output, reference)
+                row["loco_heldout_ffn_tokens"] = len(x)
+
+
 @torch.no_grad()
 def analyze_offline_spectra(block, layer, calibration, config, banks, refined,
                             records, spectra, rotations):
@@ -524,6 +580,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
     compare_spectra = analysis_rotations is None and (spectrum_mode == "full" or (spectrum_mode == "sampled" and
                        layer in config.get("spectrum_layers", (0, 12, 23))))
     alignment = config.get("alignment", False)
+    loco_analysis = alignment == "loco" or config.get("loco_identity_analysis", False)
+    is_loco_alignment = alignment == "loco" and config["loco"]["rotation_rank"] > 0
+    if alignment == "loco" and not is_loco_alignment:
+        alignment = False
     offline_gpa = config.get("offline_gpa", False)
     is_butterfly = alignment == "butterfly"
     base_only_fast = (only_e and ranks == [0] and config["refine_sweeps"] == 0 and
@@ -638,7 +698,32 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             if only_e and not alignment:
                 align_metrics.update(similarity_metrics(w, members_sign, "before"))
                 align_metrics.update(similarity_metrics(w, members_sign, "after"))
-            if alignment:
+            if is_loco_alignment:
+                fit_started = time.perf_counter()
+                fit, hit = loco.fit_group(w, members, config, layer, key)
+                align_metrics.update(loco.fitting_metrics(fit, hit, config["loco"]["rotation_rank"], fit_started))
+                if alignment_history is not None:
+                    alignment_history[f"{layer}/{key}/{group_id}"] = fit["history"]
+                individual_alignment = [fit["diagnostics"].get(i, {}) for i in members]
+                original_w = w
+                original_c = [(entry["covariance"].to(g.device).float() if entry is not None and
+                               entry.get("count", 0) else torch.eye(cols, device=g.device))
+                              for entry in entries]
+                original_held_c = [(entry["covariance"].to(g.device).float() if entry is not None and
+                                    entry.get("count", 0) else None)
+                                   for entry in (heldout["experts"].get(i, {}).get(key) if heldout else None
+                                                 for i in members)]
+                stored = fit["rotations"]
+                rotation = [prepare_loco(stored[i], g.device) if i in stored else None for i in members]
+                for part in parts_e.values():
+                    part["rotations"].update(stored)
+                align_metrics.update(similarity_metrics(w, members_sign, "before"))
+                w = [rotate_rows(wi, qi) for wi, qi in zip(w, rotation, strict=True)]
+                members_sign = [_weight_signs(wi, g, config["row_chunk"]) for wi in w]
+                align_metrics.update(similarity_metrics(w, members_sign, "after"))
+                del fit, stored
+                rotation_fp32 = None
+            elif alignment:
                 alignment_started = stage_start()
                 align_wall = time.perf_counter()
                 diagnostics_started = stage_start()
@@ -1101,6 +1186,12 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                              projected_covariances=cg, projected_energies=p)
                             if config["refine_sweeps"] else None)
                 stage_end("refinement_geometry_seconds", geometry_started)
+                initial_spectral = [{} for _ in members]
+                if loco_analysis and spectrum_mode != "none":
+                    for local, expert_id in enumerate(members):
+                        initial_spectral[local] = _loco_spectra(spectra, f"{key}_{expert_id}_initial",
+                            e_residual[local], roots[local][0], e_singular[local], e_source_energies[local],
+                            w[local], denominators[local], "loco_initial")
                 for rank in ranks:
                     d_factors = [(u[:, :rank], v[:rank]) for u, v in e_factors]
                     refined_cache_path = None
@@ -1211,7 +1302,10 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             stage_end("offline_original_svd_seconds", svd_started)
                             source_energy = float(source_energy)
                         parts_e[rank]["scales"][expert_id] = final_scale.cpu()
-                        factor["E"][rank]["projections"][key][expert_id] = {"u": u.cpu(), "v": v.cpu()}
+                        factor["E"][rank]["projections"][key][expert_id] = (
+                            {"u": u.to("cpu", copy=True, memory_format=torch.contiguous_format),
+                             "v": v.to("cpu", copy=True, memory_format=torch.contiguous_format)}
+                            if is_loco_alignment and rollback else {"u": u.cpu(), "v": v.cpu()})
                         if spectrum_mode != "none":
                             spectra[f"{key}_{expert_id}_E_r{rank}"] = singular.cpu().numpy()
                         approximation = final_base + u.float() @ v.float()
@@ -1286,6 +1380,49 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                             extra["heldout_relative_l2_error_original"] = math.sqrt(max(0.,
                                 activation_loss(original_metric_w, deployed_approximation,
                                                 original_metric_held)))
+                        if loco_analysis:
+                            base_error = original_metric_w - deployed_base
+                            residual_error = w[local] - final_base
+                            proposed_base = refined_scale[local][:, None] * unscaled if rollback else final_base
+                            extra.update(
+                                loco_base_cosine=float(torch.nn.functional.cosine_similarity(
+                                    original_metric_w.flatten(), deployed_base.flatten(), dim=0)),
+                                loco_base_weight_relative_l2=loco.relative_l2(deployed_base, original_metric_w),
+                                loco_base_calibration_relative_l2=loco.activation_relative_l2(
+                                    base_error, original_metric_w, original_metric_c),
+                                loco_base_heldout_projection_relative_l2=loco.activation_relative_l2(
+                                    base_error, original_metric_w, original_metric_held),
+                                loco_final_heldout_projection_relative_l2=extra.get("heldout_relative_l2_error_original"),
+                                loco_initial_base_calibration_relative_l2=math.sqrt(
+                                    cached_activation_loss(w[local], e_base[local], c[local], denominators[local])),
+                                loco_initial_base_heldout_projection_relative_l2=(
+                                    math.sqrt(cached_activation_loss(w[local], e_base[local], held_c[local],
+                                                                    held_denominators[local]))
+                                    if held_c[local] is not None else None),
+                                loco_proposed_base_calibration_relative_l2=math.sqrt(
+                                    cached_activation_loss(w[local], proposed_base, c[local], denominators[local])),
+                                loco_proposed_base_heldout_projection_relative_l2=(
+                                    math.sqrt(cached_activation_loss(w[local], proposed_base, held_c[local],
+                                                                    held_denominators[local]))
+                                    if held_c[local] is not None else None),
+                                loco_residual_weight_ratio=float(residual_error.norm() / w[local].norm().clamp_min(1e-30)),
+                                loco_residual_activation_ratio=math.sqrt(base_loss),
+                                loco_residual_reconstruction_relative_l2=loco.relative_l2(u.float() @ v.float(),
+                                                                                        residual_error),
+                                loco_candidate_acceptance_ratio=refinement["accepted_flips"] /
+                                    max(1, refinement["candidate_flips"]),
+                                loco_refine_rollback_count=int(rollback),
+                                loco_bit_refine_rollback_count=int(refinement.get("refinement_objective_rollback", False)),
+                                loco_committed_flips=0 if rollback else refinement["accepted_flips"],
+                                **initial_spectral[local])
+                            if spectrum_mode != "none":
+                                if rollback:
+                                    extra.update({k.replace("loco_initial", "loco_refined"): value
+                                                  for k, value in initial_spectral[local].items()})
+                                else:
+                                    extra.update(_loco_spectra(spectra, f"{key}_{expert_id}_refined_r{rank}",
+                                        residual_error, roots[local][0], singular, source_energy,
+                                        w[local], denominators[local], "loco_refined"))
                         records.append({"layer": layer, "projection": key, "expert": expert_id,
                                         "group": group_id, "case": "E", "rank": rank,
                                         "pre_bundle_bit_agreement": pair_agreement,
@@ -1351,7 +1488,7 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
                         row.update(individual_alignment[members.index(row["expert"])])
             if progress is not None:
                 progress(layer, key, group_id, len(groups))
-            if has_meta or not alignment:
+            if has_meta or not alignment or is_loco_alignment:
                 del w, members_sign, covariance_items, c, roots, cg, p
                 del item, c_i, cg_i, roots_i, cached_item
                 del base_approx, residual, unscaled_by_case, held_c, base_losses
@@ -1374,6 +1511,9 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
         heldout_loss = row.get("heldout_activation_loss")
         row["heldout_relative_l2_error"] = (math.sqrt(max(0., heldout_loss))
                                              if heldout_loss is not None else None)
+    if loco_analysis and heldout and heldout.get("loco_probes"):
+        _loco_heldout_ffn(block, layer, config, banks, refined, factor, heldout["loco_probes"],
+                          records, g.device)
     if pending_events:
         torch.cuda.synchronize()
         for name, started, ended in pending_events:
@@ -1383,6 +1523,26 @@ def compress_layer(block, layer, calibration, config, banks, heldout=None, profi
             profile.get("svd_D_seconds", 0.) + profile.get("svd_D_for_E_seconds", 0.) +
             profile.get("svd_E_seconds", 0.) + profile.get("offline_original_svd_seconds", 0.))
     return base, factor, refined, records, spectra
+
+
+def loco_rotation_path(root, layer):
+    return root / f"loco_rotations_layer_{layer}.pt"
+
+
+def _stored_loco_rotations(root, layer, state, config):
+    path = loco_rotation_path(root, layer)
+    payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    if (payload["format"] != loco.LAYER_FORMAT or payload["layer"] != layer
+            or payload["options"] != config["loco"]
+            or payload["model"] != config.get("loco_model_identity")):
+        raise ValueError(f"Case E LoCO rotation checkpoint fingerprint differs: {path}")
+    for key in KEYS:
+        part = state["projections"][key]
+        saved = payload["projections"][key]
+        if saved["groups"] != part["groups"] or part.get("rotations"):
+            raise ValueError(f"Case E LoCO checkpoint grouping differs: {path}, {key}")
+        loco.validate_rotations(saved["rotations"], part["groups"], part["shape"][1], config["loco"])
+    return payload["projections"]
 
 
 def install_layer(block, base_state, factor_state, config, banks, backend):
@@ -1407,6 +1567,8 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
     for key in KEYS:
         part = base_state["projections"][key]
         validate_groups(part["groups"], n, config["group_size"])
+        if config.get("alignment") == "loco":
+            loco.validate_rotations(part.get("rotations", {}), part["groups"], part["shape"][1], config["loco"])
         if offline_gpa and part.get("rotations"):
             raise ValueError("offline GPA checkpoint cannot contain rotations")
         shared[key] = {int(i): t.to(device) for i, t in part["sketches"].items()}
@@ -1422,15 +1584,19 @@ def install_layer(block, base_state, factor_state, config, banks, backend):
                 qjl_correction=not case_e)
             if expert_id in part.get("rotations", {}):
                 stored = part["rotations"][expert_id]
-                rotations[key] = ({"type": "butterfly", "angles": stored["angles"].to(device)}
-                                  if isinstance(stored, dict) else stored.to(device))
+                if config.get("alignment") == "loco":
+                    rotations[key] = {name: item.to(device) if isinstance(item, torch.Tensor) else item
+                                      for name, item in stored.items()}
+                else:
+                    rotations[key] = ({"type": "butterfly", "angles": stored["angles"].to(device)}
+                                      if isinstance(stored, dict) else stored.to(device))
             if offline_gpa:
                 if key in rotations:
                     raise ValueError("offline GPA inference cannot load rotations")
             elif config.get("alignment") == "butterfly":
                 if key not in rotations or rotations[key]["angles"].dtype != torch.float32:
                     raise ValueError("missing or invalid butterfly angles")
-            elif config.get("alignment", False):
+            elif config.get("alignment", False) and config["alignment"] != "loco":
                 anchor = part["groups"][part["group_id"][expert_id]][0]
                 if (expert_id != anchor) != (key in rotations):
                     raise ValueError("missing or unexpected alignment rotation")
@@ -1473,6 +1639,10 @@ def load_checkpoint(model, checkpoint_dir, case, backend, rank=None):
                      f"base_{'A' if case == 'A' else 'B'}_layer_{layer}.pt")
         base = torch.load(checkpoint_dir / base_name,
                           map_location="cpu", weights_only=False)
+        if case == "E" and config.get("alignment") == "loco":
+            rotation_parts = _stored_loco_rotations(checkpoint_dir, layer, base, config)
+            for key in KEYS:
+                base["projections"][key]["rotations"] = rotation_parts[key]["rotations"]
         factor = (torch.load(checkpoint_dir / f"factor_{case}_r{rank}_layer_{layer}.pt",
                              map_location="cpu", weights_only=False) if case in ("C", "D", "E") else None)
         install_layer(model.model.layers[layer].mlp, base, factor, config, banks, backend)
@@ -1484,7 +1654,7 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
     if rank is None:
         rank = max(config.get("ranks", [config["rank"]]))
     disk = (root / "manifest.json").stat().st_size
-    sketch = scales = lowrank = rotation_bytes = count = angle_count = 0
+    sketch = scales = lowrank = rotation_bytes = count = angle_count = loco_parameter_count = 0
     for layer in config["layers"]:
         path = (root / f"base_E_r{rank}_layer_{layer}.pt" if case == "E" else
                 root / f"base_{'A' if case == 'A' else 'B'}_layer_{layer}.pt")
@@ -1493,6 +1663,13 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
                 config.get("offline_gpa", False)):
             raise ValueError("Case E base checkpoint offline GPA setting differs")
         disk += path.stat().st_size
+        if case == "E" and config.get("alignment") == "loco":
+            rotation_parts = _stored_loco_rotations(root, layer, state, config)
+            disk += loco_rotation_path(root, layer).stat().st_size
+            for part in rotation_parts.values():
+                rotation_bytes += sum(rotation_storage_bytes(factor) for factor in part["rotations"].values())
+                loco_parameter_count += sum(factor["loco_u"].numel() + factor["loco_v"].numel()
+                                            for factor in part["rotations"].values())
         for part in state["projections"].values():
             rows, cols = part["shape"]
             count += len(part["scales"]) * rows * cols
@@ -1518,6 +1695,8 @@ def checkpoint_sizes(checkpoint_dir, config, case, rank=None):
     return {"shared_sketch_bytes": sketch, "row_scale_bytes": scales,
             "lowrank_residual_bytes": lowrank, "alignment_bytes": rotation_bytes,
             "alignment_parameter_count": angle_count,
+            **({"loco_rotation_factor_bytes": rotation_bytes, "loco_rotation_parameter_count": loco_parameter_count}
+               if config.get("alignment") == "loco" else {}),
             "alignment_bpw": 8 * rotation_bytes / count,
             "actual_checkpoint_bytes": disk,
             "metadata_and_container_bytes": disk - sketch - scales - lowrank - rotation_bytes,

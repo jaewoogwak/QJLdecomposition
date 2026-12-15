@@ -29,7 +29,8 @@ from rescode.evaluation import evaluate_fewshot
 from rescode.merging.eval_summary import report_eval_summary
 from rescode.qjl.activation_bundle_model import (CASES, FORMAT, CASE_E_SCALE_CONVENTION,
                                                  analyze_offline_spectra, checkpoint_sizes,
-                                                 compress_layer, load_checkpoint)
+                                                 compress_layer, load_checkpoint, loco_rotation_path)
+from rescode.qjl import activation_loco as loco
 from rescode.qjl.activation_bundle_model import KEYS, make_groups
 from rescode.qjl.activation_alignment import rotate_rows, similarity_metrics
 from rescode.qjl.activation_butterfly import apply_butterfly_batch, fit_joint_butterfly
@@ -38,7 +39,7 @@ from rescode.qjl.core import pack_signs
 from rescode.qjl.exponent_model import PROJECTIONS
 from rescode.qjl.base_bundle_analysis import StreamingRoutedMoments
 from rescode.qjl.activation_calibration import (FORMAT as CALIBRATION_FORMAT,
-                                                collect_layerwise, token_batches)
+                                                LOCO_PROBE_LIMIT, collect_layerwise, token_batches)
 from rescode.qjl.model_adapter import (model_spec_from_path, validate_model,
                                       manifest_architecture)
 from run_base_bundling import (DEFAULT_MODEL_PATH, ensure_model_snapshot, load_model, original_storage,
@@ -81,7 +82,13 @@ def arguments(argv=None):
     p.add_argument("--svd-niter", type=int, default=2)
     p.add_argument("--svd-seed", type=int, default=0)
     p.add_argument("--alignment", nargs="?", const="true", default="false",
-                   type=str.lower, choices=("true", "false", "butterfly"))
+                   type=str.lower, choices=("true", "false", "butterfly", "loco"))
+    p.add_argument("--rotation-rank", type=int, default=loco.OPTIONS["rotation_rank"])
+    for name in ("outer_iters", "inner_steps", "lr", "tol", "init", "centroid_init", "seed", "factor_dtype"):
+        p.add_argument("--loco-" + name.replace("_", "-"), type=type(loco.OPTIONS[name]), default=loco.OPTIONS[name])
+    p.add_argument("--loco-cache-dir", type=Path)
+    p.add_argument("--loco-baseline-dir", type=Path,
+                   help="Compare reports against an otherwise identical rotation-rank-zero Case E run")
     p.add_argument("--alignment_block_size", "--alignment-block-size", type=int, default=128)
     p.add_argument("--offline-gpa", nargs="?", const="true", default="false",
                    type=str.lower, choices=("true", "false"),
@@ -125,7 +132,7 @@ def arguments(argv=None):
     p.add_argument("--skip-eval", action="store_true")
     args = p.parse_args(argv)
     args.alignment = {"false": False, "true": True,
-                      "butterfly": "butterfly"}[args.alignment]
+                      "butterfly": "butterfly", "loco": "loco"}[args.alignment]
     args.offline_gpa = args.offline_gpa == "true"
     if args.gpa_objective == "activation-simple" and (
             args.alignment is not True or args.gpa_solver != "legacy" or
@@ -213,7 +220,56 @@ def arguments(argv=None):
                       (model_root / "shared_cache" if model_root else
                        Path("results/activation_bundle/shared_cache"))).resolve()
     args.gpa_cache_dir = args.gpa_cache_dir.resolve() if args.gpa_cache_dir else None
+    args.loco_cache_dir = (args.loco_cache_dir or args.cache_dir / "loco_rotations").resolve()
+    if args.loco_baseline_dir is not None:
+        args.loco_baseline_dir = args.loco_baseline_dir.resolve()
+    explicit = {argument.split("=", 1)[0] for argument in (argv if argv is not None else sys.argv[1:])}
+    manifest = args.checkpoint_dir / "manifest.json"
+    if args.mode in ("eval", "report") and manifest.is_file():
+        stored = json.loads(manifest.read_text())
+        if stored.get("alignment") == "loco" and "--alignment" not in explicit:
+            args.alignment = "loco"
+        if args.alignment == "loco":
+            options = stored.get("loco", {"rotation_rank": 0})
+            for name, value in options.items():
+                flag = _loco_flag(name)
+                if name in loco.OPTIONS and flag not in explicit:
+                    setattr(args, _loco_attr(name), value)
+            if "--model-path" not in explicit and "model_path" in stored:
+                args.model_path = Path(stored["model_path"])
+            if "--group-size" not in explicit:
+                args.group_size = stored["group_size"]
+    if args.alignment == "loco":
+        try:
+            loco.settings(_loco_options(args))
+        except (ValueError, TypeError) as error:
+            p.error(str(error))
+        if args.mode == "eval" and args.case != "E":
+            p.error("LoCO evaluation requires --case E")
+    elif any(_loco_flag(name) in explicit for name in loco.OPTIONS) or "--loco-cache-dir" in explicit:
+        p.error("LoCO options require --alignment loco")
     return args
+
+
+def _loco_flag(name):
+    return "--" + _loco_attr(name).replace("_", "-")
+
+
+def _loco_attr(name):
+    return name if name == "rotation_rank" else f"loco_{name}"
+
+
+def _loco_options(args):
+    return {name: getattr(args, _loco_attr(name)) for name in loco.OPTIONS}
+
+
+def _checkpoint_alignment(args):
+    return False if args.alignment == "loco" and args.rotation_rank == 0 else args.alignment
+
+
+def _loco_flags_match(config, args):
+    saved = config["loco"]
+    return saved == loco.identity(_loco_options(args), saved["gpu_memory_fraction"])
 
 
 def _texts(path, limit):
@@ -359,6 +415,46 @@ def cache_complete(args, layers):
     return all(path.is_file() for path in shards)
 
 
+def _loco_probe_path(args, layer):
+    return args.cache_dir / "loco_heldout_probes_v1" / f"layer_{layer}.pt"
+
+
+def _loco_probe_identity(args):
+    manifest = args.cache_dir / "calibration_manifest.json"
+    return {"source": _sha256(manifest), "per_expert_limit": LOCO_PROBE_LIMIT,
+            "sampling": "first-valid-native-routed-gate-inputs-v1"}
+
+
+def _load_loco_probes(args, layer):
+    record = torch.load(_loco_probe_path(args, layer), map_location="cpu", weights_only=True, mmap=True)
+    if record["layer"] != layer or record["identity"] != _loco_probe_identity(args):
+        raise ValueError(f"LoCO held-out probe fingerprint differs in layer {layer}")
+    if any(x.ndim != 2 or x.dtype != torch.bfloat16 or not 0 < len(x) <= LOCO_PROBE_LIMIT
+           for x in record["probes"].values()):
+        raise ValueError(f"invalid LoCO held-out FFN samples in layer {layer}")
+    return record["probes"]
+
+
+def _pending_loco_probes(args, layers):
+    if getattr(args, "alignment", False) != "loco":
+        return {}
+    pending = {}
+    for layer in layers:
+        try:
+            _load_loco_probes(args, layer)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            pending[layer] = _loco_probe_path(args, layer)
+    return pending
+
+
+def _restore_calibration_paths(args):
+    manifest = args.cache_dir / "calibration_manifest.json"
+    if args.calibration_jsonl is None and manifest.is_file():
+        source = json.loads(manifest.read_text())
+        args.calibration_jsonl = Path(source["calibration_jsonl"])
+        args.heldout_jsonl = Path(source["heldout_jsonl"])
+
+
 def calibrate(args, model, tokenizer, layers):
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -372,7 +468,8 @@ def calibrate(args, model, tokenizer, layers):
     source = _cache_source(args, layers)
     source_path = args.cache_dir / "calibration_manifest.json"
     already_complete = cache_complete(args, layers)
-    if already_complete and args.resume:
+    probe_paths = _pending_loco_probes(args, layers)
+    if already_complete and args.resume and not probe_paths:
         print("[calibrate] compatible covariance cache reused", flush=True)
         return
     if not source_path.exists():
@@ -381,13 +478,16 @@ def calibrate(args, model, tokenizer, layers):
         # Adopt a compatible version-1 cache. Its covariance payload remains
         # unchanged; the new manifest adds the model revision hash.
         atomic_json(source_path, source)
-    if args.calibration_backend == "layerwise":
-        batches = {"calibration": token_batches(tokenizer, calibration,
-                       args.calibration_batch_size, args.max_length, args.length_bucketing),
-                   "heldout": token_batches(tokenizer, heldout,
-                       args.calibration_batch_size, args.max_length, args.length_bucketing)}
-        profiles, storage = collect_layerwise(model.model, batches, layers, args.cache_dir,
-             hidden_cache=args.hidden_cache, resume=args.resume, profile=args.profile)
+    probe_identity = _loco_probe_identity(args) if probe_paths else None
+    probes_only = already_complete and args.resume and bool(probe_paths)
+    if args.calibration_backend == "layerwise" or probes_only:
+        texts = {"heldout": heldout} if probes_only else {"calibration": calibration, "heldout": heldout}
+        batches = {split: token_batches(tokenizer, items, args.calibration_batch_size,
+                                        args.max_length, args.length_bucketing)
+                   for split, items in texts.items()}
+        profiles, storage = collect_layerwise(model.model, batches, sorted(probe_paths) if probes_only else layers,
+             args.cache_dir, hidden_cache=args.hidden_cache, resume=args.resume, profile=args.profile,
+             probe_paths=probe_paths, probe_identity=probe_identity)
         atomic_json(args.cache_dir / "calibration_profile.json",
                     {"backend": "layerwise", "hidden_cache": storage,
                      "layers": profiles,
@@ -398,10 +498,11 @@ def calibrate(args, model, tokenizer, layers):
     reference_profile = []
     for split, texts in (("calibration", calibration), ("heldout", heldout)):
         paths = [args.cache_dir / f"{split}_layer_{layer}.pt" for layer in layers]
-        if args.resume and all(path.exists() for path in paths):
+        if args.resume and all(path.exists() for path in paths) and not (split == "heldout" and probe_paths):
             print(f"[calibrate] {split}: resumed", flush=True)
             continue
-        collector = StreamingRoutedMoments(model, layers, probe_limit=0, profile=args.profile)
+        collector = StreamingRoutedMoments(model, layers,
+            probe_limit=LOCO_PROBE_LIMIT if split == "heldout" and probe_paths else 0, profile=args.profile)
         forward_seconds = 0.
         batches = token_batches(tokenizer, texts, args.calibration_batch_size,
                                 args.max_length, args.length_bucketing)
@@ -425,14 +526,19 @@ def calibrate(args, model, tokenizer, layers):
             snapshot = collector.snapshot()
             checkpoint_started = time.perf_counter()
             for layer in layers:
-                save_torch(args.cache_dir / f"{split}_layer_{layer}.pt", snapshot[layer])
+                path = args.cache_dir / f"{split}_layer_{layer}.pt"
+                if split == "heldout" and layer in probe_paths:
+                    probes = {i: parts["gate"]["probe"] for i, parts in snapshot[layer]["experts"].items()
+                              if parts["gate"]["probe"] is not None}
+                    save_torch(probe_paths[layer], {"identity": probe_identity, "layer": layer, "probes": probes})
+                if not args.resume or not path.exists():
+                    save_torch(path, snapshot[layer])
             reference_profile.append({"split": split, "forward_seconds": forward_seconds,
                 **collector.profile, "checkpoint_io_seconds": time.perf_counter() - checkpoint_started})
         finally:
             collector.close()
             del collector
             gc.collect()
-    atomic_json(source_path, source)
     atomic_json(args.cache_dir / "calibration_profile.json",
                 {"backend": "reference", "splits": reference_profile,
                  "cpu_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
@@ -476,6 +582,9 @@ def _config(args, layers):
             **({"spectrum_layers": args.spectrum_layers} if
                args.spectrum_analysis == "sampled" else {}),
             **({"diagnostics": "minimal"} if args.diagnostics == "minimal" else {}),
+            **({"alignment": "loco", "loco": loco.identity(_loco_options(args), args.gpu_memory_fraction),
+                "loco_model_identity": _model_identity(args.model_path)}
+               if args.alignment == "loco" and args.rotation_rank else {}),
             **({"alignment": True, "alignment_block_size": args.alignment_block_size,
                 "alignment_dtype": "bfloat16", "alignment_max_iterations": 20,
                 "alignment_relative_tolerance": 1e-5,
@@ -886,6 +995,8 @@ def _layer_paths(root, layer, config):
     if (config.get("alignment") == "butterfly" or
             config.get("gpa_objective", "weight") == "activation-simple"):
         names.append(f"alignment_history_layer_{layer}.json")
+    if config.get("alignment") == "loco":
+        names.extend((loco_rotation_path(root, layer).name, f"alignment_history_layer_{layer}.json"))
     return [root / name for name in names]
 
 
@@ -941,6 +1052,10 @@ def compress(args, model, layers):
             raise FileExistsError("checkpoint exists; pass --resume")
     else:
         atomic_json(manifest, config)
+    run_config = dict(config)
+    using_loco = getattr(args, "alignment", False) == "loco"
+    if using_loco:
+        run_config.update(loco_cache_dir=str(args.loco_cache_dir), loco_identity_analysis=not args.rotation_rank)
     banks = {}
     bar = tqdm(total=sum(3 * len(model.model.layers[layer].mlp.experts) //
                          config["group_size"] + 1 for layer in layers),
@@ -972,6 +1087,8 @@ def compress(args, model, layers):
         if not held_path.exists():
             raise FileNotFoundError(f"held-out covariance cache missing: {held_path}")
         heldout = torch.load(held_path, map_location="cpu", weights_only=False)
+        if using_loco:
+            heldout["loco_probes"] = _load_loco_probes(args, layer)
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         started = time.perf_counter()
@@ -982,7 +1099,7 @@ def compress(args, model, layers):
                           (args.spectrum_analysis == "sampled" and layer in args.spectrum_layers)))
         analysis_rotations = {} if analyze_layer else None
         base, factors, refined, records, spectra = compress_layer(model.model.layers[layer].mlp,
-                                            layer, calibration, config, banks, heldout,
+                                            layer, calibration, run_config, banks, heldout,
                                             profile=stage_profile, progress=progress,
                                             alignment_history=alignment_history,
                                             analysis_rotations=analysis_rotations)
@@ -992,8 +1109,20 @@ def compress(args, model, layers):
             for case, state in base.items():
                 save_torch(root / f"base_{case}_layer_{layer}.pt", state)
         if "E" in config["cases"]:
+            if config.get("alignment") == "loco":
+                parts = refined[config["ranks"][0]]["projections"]
+                save_torch(loco_rotation_path(root, layer), {
+                    "format": loco.LAYER_FORMAT, "layer": layer, "options": config["loco"],
+                    "model": config["loco_model_identity"],
+                    "projections": {k: {"groups": part["groups"], "rotations": part["rotations"]}
+                                    for k, part in parts.items()}})
             for rank in config["ranks"]:
-                save_torch(root / f"base_E_r{rank}_layer_{layer}.pt", refined[rank])
+                state = refined[rank]
+                if config.get("alignment") == "loco":
+                    state = {**state, "projections": {
+                        k: {name: value for name, value in part.items() if name != "rotations"}
+                        for k, part in state["projections"].items()}}
+                save_torch(root / f"base_E_r{rank}_layer_{layer}.pt", state)
         for case in ("C", "D"):
             if case in config["cases"]:
                 for rank in config["ranks"]:
@@ -1050,6 +1179,10 @@ def compress(args, model, layers):
             "checkpoint_io_seconds": checkpoint_seconds,
             "cpu_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
             "covariance_cache_bytes": cal_path.stat().st_size + held_path.stat().st_size,
+            **({"loco_fitting_seconds": sum(
+                    float(row["loco_fit_seconds"]) for row in {
+                        (r["projection"], r["group"]): r for r in records
+                        if "loco_fit_seconds" in r}.values())} if using_loco else {}),
             "gpu_peak_allocated_bytes": [torch.cuda.max_memory_allocated(i)
                                          for i in range(torch.cuda.device_count())]})
         block = model.model.layers[layer].mlp
@@ -1064,7 +1197,7 @@ def compress(args, model, layers):
 
 
 def _resident(model):
-    sketch, scales, factors, rotations = {}, {}, {}, {}
+    sketch, scales, factors, rotations, loco_parameters, loco_runtime = {}, {}, {}, {}, {}, {}
     for layer in model.model.layers:
         for expert in getattr(layer.mlp, "_compact_experts", ()):
             for base in expert.bases.values():
@@ -1078,20 +1211,29 @@ def _resident(model):
                         storage = tensor.untyped_storage()
                         factors[storage.data_ptr()] = storage.nbytes()
             for rotation in getattr(expert, "rotations", {}).values():
-                for tensor in ((rotation.angles, rotation.cosines, rotation.sines)
-                               if hasattr(rotation, "angles") else (rotation.q,)):
-                    if tensor.is_cuda:
+                if isinstance(rotation, loco.LocoInputRotation):
+                    buckets = ((rotation.u, loco_parameters), (rotation.v, loco_parameters),
+                               (rotation.reduced, loco_runtime))
+                else:
+                    tensors = ((rotation.angles, rotation.cosines, rotation.sines)
+                               if hasattr(rotation, "angles") else (rotation.q,))
+                    buckets = [(tensor, rotations) for tensor in tensors]
+                for tensor, bucket in buckets:
+                    if tensor is not None and tensor.is_cuda:
                         storage = tensor.untyped_storage()
-                        rotations[storage.data_ptr()] = storage.nbytes()
+                        bucket[storage.data_ptr()] = storage.nbytes()
     projection = sum(bank.resident_bytes("cuda") for bank in
                      getattr(model, "_activation_bundle_banks", {}).values())
+    alignment_bytes = sum(rotations.values()) + sum(loco_parameters.values()) + sum(loco_runtime.values())
     return {"gpu_shared_sketch_bytes": sum(sketch.values()),
             "gpu_row_scale_bytes": sum(scales.values()),
             "gpu_lowrank_bytes": sum(factors.values()),
             "gpu_projection_bytes": projection,
-            "gpu_alignment_bytes": sum(rotations.values()),
+            "gpu_alignment_bytes": alignment_bytes,
+            **({"gpu_loco_factor_bytes": sum(loco_parameters.values()),
+                "gpu_loco_runtime_cache_bytes": sum(loco_runtime.values())} if loco_parameters else {}),
             "gpu_compact_total_bytes": sum(sketch.values()) + sum(scales.values()) +
-                                       sum(factors.values()) + sum(rotations.values()) + projection}
+                                       sum(factors.values()) + alignment_bytes + projection}
 
 
 def evaluation_signature(args, case, rank):
@@ -1109,6 +1251,11 @@ def evaluation_signature(args, case, rank):
         signature["offline_gpa"] = True
     if args.gpa_objective != "weight" and case != "original":
         signature["gpa_objective"] = args.gpa_objective
+    if case == "E" and _checkpoint_alignment(args) == "loco":
+        signature["loco_rotation_shards"] = [
+            [path.stat().st_size, path.stat().st_mtime_ns]
+            for path in (loco_rotation_path(args.checkpoint_dir, layer)
+                         for layer in json.loads(manifest.read_text())["layers"])]
     if args.alignment == "butterfly" and case != "original":
         signature.update({"alignment": "butterfly", "butterfly_depth": args.butterfly_depth,
                           "butterfly_steps": args.butterfly_steps,
@@ -1280,7 +1427,8 @@ def report(args):
                 with path.open(newline="") as handle:
                     all_rows.extend(csv.DictReader(handle))
         if all_rows:
-            save_csv(out / "per_expert.csv", all_rows)
+            columns = dict.fromkeys(name for row in all_rows for name in row)
+            save_csv(out / "per_expert.csv", [{key: row.get(key) for key in columns} for row in all_rows])
             grouped = {}
             fields = ("pre_bundle_bit_agreement", "bit_preservation", "base_weight_relative_error",
                       "base_activation_loss", "residual_weight_ratio", "residual_activation_ratio",
@@ -1328,7 +1476,7 @@ def report(args):
             fields = tuple(dict.fromkeys((*fields, *(
                 name for row in all_rows for name in row
                 if name.startswith(("aligned_residual_", "rotation_correction_",
-                                    "original_residual_")) or name in (
+                                    "original_residual_", "loco_")) or name in (
                     "weight_error_fro", "activation_error_fro", "base_weight_error_fro")))))
             for row in all_rows:
                 key = (row["case"], int(row["rank"]))
@@ -1354,6 +1502,34 @@ def report(args):
                             item[f"mean_{field}"] = sum(values) / len(values)
                     by_projection.append(item)
             atomic_json(out / "analysis_summary_by_projection.json", by_projection)
+            loco_rows = [row for row in all_rows if row.get("loco_base_cosine") not in (None, "")]
+            for filename, dimensions in (("loco_by_group.csv", ("layer", "projection", "group", "rank")),
+                                         ("loco_by_layer.csv", ("layer", "rank"))):
+                groups = {}
+                for row in loco_rows:
+                    key = tuple(row[name] for name in dimensions)
+                    groups.setdefault(key, []).append(row)
+                if not groups:
+                    continue
+                summaries = []
+                for key, rows in groups.items():
+                    summary = dict(zip(dimensions, key, strict=True), matrix_count=len(rows))
+                    for field in fields:
+                        values = [float(row[field]) for row in rows if row.get(field) not in (None, "", "None")]
+                        if values:
+                            summary[f"mean_{field}"] = sum(values) / len(values)
+                    group_rows = {(row["projection"], row["group"]): row for row in rows}
+                    for field in ("candidate_flips", "accepted_flips", "loco_committed_flips",
+                                  "loco_refine_rollback_count", "loco_bit_refine_rollback_count"):
+                        counts = [int(row[field]) for row in group_rows.values()
+                                  if row.get(field) not in (None, "", "None")]
+                        if counts:
+                            summary[field] = sum(counts)
+                    summaries.append(summary)
+                names = dict.fromkeys(name for row in summaries for name in row)
+                save_csv(out / filename, [{name: row.get(name) for name in names} for row in summaries])
+            if getattr(args, "loco_baseline_dir", None):
+                _report_loco_comparison(args.loco_baseline_dir, config, all_rows, out)
             spectrum_paths = [args.checkpoint_dir / f"spectrum_layer_{layer}.npz"
                               for layer in config["layers"]]
             plot_dir = out / "plots"
@@ -1453,6 +1629,8 @@ def report(args):
                 peaks.extend(item["gpu_peak_allocated_bytes"])
                 cpu_peaks.append(item.get("cpu_peak_rss_bytes", 0))
                 cache_bytes += item.get("covariance_cache_bytes", 0)
+                if "loco_fitting_seconds" in item:
+                    stage_totals["loco_fitting_seconds"] = stage_totals.get("loco_fitting_seconds", 0.) + item["loco_fitting_seconds"]
                 stage_totals["checkpoint_io_seconds"] = (
                     stage_totals.get("checkpoint_io_seconds", 0.) +
                     item.get("checkpoint_io_seconds", 0.))
@@ -1515,6 +1693,16 @@ def report(args):
                   "from inference checkpoint bytes. Original checkpoint bytes count "
                   "the whole BF16 model, while compressed checkpoint bytes count "
                   "routed weights of selected layers.", ""]
+        if config.get("alignment") == "loco" or any("loco_base_cosine" in row for row in all_rows):
+            lines += ["LoCO base metrics use the stored binary base and fitted row scale. "
+                      "Final metrics also include the BF16 residual. "
+                      "Held-out projection errors use routed input covariances. "
+                      "SwiGLU errors use a shared cache of the first 128 valid routed inputs per expert.",
+                      "Spectrum retention is relative to residual energy. Normalized tail energy is "
+                      "relative to the original weight or routed activation energy. "
+                      "Group, projection and global summaries use arithmetic means of available expert rows.",
+                      "Rotation factors are shared on disk across residual ranks. Per-variant BPW charges "
+                      "the actual rotation shard and the selected base and factor shards once.", ""]
     else:
         lines += ["", "A and B contain packed group sketches and expert scales only. "
                   "C and D use B's base; E uses a refined code. Calibration cache bytes "
@@ -1522,6 +1710,48 @@ def report(args):
                   "bytes count the whole BF16 model, while compressed checkpoint bytes "
                   "count routed weights of selected layers.", ""]
     (out / "REPORT.md").write_text("\n".join(lines))
+
+
+def _report_loco_comparison(baseline, config, rows, output):
+    baseline_config = json.loads((baseline / "checkpoint" / "manifest.json").read_text())
+    wanted = {key: value for key, value in config.items()
+              if key not in ("alignment", "loco", "loco_model_identity")}
+    if config.get("alignment") != "loco" or baseline_config != wanted:
+        raise ValueError("LoCO comparison requires the same Case E configuration with rotation rank zero")
+    fields = ("pairwise_bit_agreement_after", "loco_base_cosine", "loco_base_weight_relative_l2",
+              "loco_base_calibration_relative_l2", "loco_base_heldout_projection_relative_l2",
+              "loco_final_heldout_projection_relative_l2", "loco_base_heldout_ffn_relative_l2",
+              "loco_final_heldout_ffn_relative_l2", "loco_residual_weight_ratio",
+              "loco_residual_activation_ratio", "loco_residual_reconstruction_relative_l2",
+              *(f"loco_refined_activation_normalized_tail_rank_{rank}" for rank in loco.SPECTRUM_RANKS))
+
+    def key(row):
+        return tuple(row[name] for name in ("layer", "projection", "expert", "rank"))
+
+    with (baseline / "per_expert.csv").open(newline="") as handle:
+        control = {key(row): row for row in csv.DictReader(handle)}
+    if not control or "loco_base_weight_relative_l2" not in next(iter(control.values())):
+        raise ValueError("generate the baseline diagnostics with --alignment loco --rotation-rank 0")
+    if set(control) != {key(row) for row in rows}:
+        raise ValueError("LoCO comparison requires the same layers, ranks and experts in both reports")
+    values = {}
+    for row in rows:
+        other = control[key(row)]
+        if row["group"] != other["group"] or row.get("loco_heldout_ffn_tokens", "") != other.get(
+                "loco_heldout_ffn_tokens", ""):
+            raise ValueError("LoCO comparison group assignment or held-out sample counts differ")
+        for field in fields:
+            if row.get(field) not in (None, "", "None") and other.get(field) not in (None, "", "None"):
+                pair = float(other[field]), float(row[field])
+                for projection in (row["projection"], "all"):
+                    values.setdefault((int(row["rank"]), projection, field), []).append(pair)
+    comparisons = []
+    for (rank, projection, field), pairs in sorted(values.items()):
+        baseline_mean = sum(p[0] for p in pairs) / len(pairs)
+        loco_mean = sum(p[1] for p in pairs) / len(pairs)
+        comparisons.append(dict(residual_rank=rank, projection=projection, metric=field,
+            count=len(pairs), baseline=baseline_mean, loco=loco_mean, delta=loco_mean - baseline_mean))
+    save_csv(output / "loco_vs_identity.csv", comparisons)
 
 
 def main(argv=None):
@@ -1533,7 +1763,7 @@ def main(argv=None):
         manifest = args.checkpoint_dir / "manifest.json"
         if manifest.exists():
             config = json.loads(manifest.read_text())
-            if (config.get("alignment", False) != args.alignment or
+            if (config.get("alignment", False) != _checkpoint_alignment(args) or
                     config.get("offline_gpa", False) != args.offline_gpa or
                     (args.alignment is True and config.get("alignment_block_size") !=
                      args.alignment_block_size) or
@@ -1543,7 +1773,8 @@ def main(argv=None):
                         config.get("gpa_svd_driver", "gesvdj") != args.gpa_svd_driver,
                         config.get("gpa_polar_backend", "svd") != args.gpa_polar_backend))) or
                     (args.alignment == "butterfly" and not
-                     _butterfly_flags_match(config, args))):
+                     _butterfly_flags_match(config, args)) or
+                    (_checkpoint_alignment(args) == "loco" and not _loco_flags_match(config, args))):
                 raise ValueError("report alignment flags do not match checkpoint manifest")
         report(args)
         return
@@ -1553,7 +1784,7 @@ def main(argv=None):
                 CASE_E_SCALE_CONVENTION):
             raise ValueError("Case E checkpoint uses the old QJL scaling convention; "
                              "recompress into a new checkpoint directory")
-        if (config.get("alignment", False) != args.alignment or
+        if (config.get("alignment", False) != _checkpoint_alignment(args) or
                 config.get("offline_gpa", False) != args.offline_gpa or
                 (args.alignment is True and
                  config.get("alignment_block_size") != args.alignment_block_size) or
@@ -1563,7 +1794,8 @@ def main(argv=None):
                     config.get("gpa_svd_driver", "gesvdj") != args.gpa_svd_driver,
                     config.get("gpa_polar_backend", "svd") != args.gpa_polar_backend))) or
                 (args.alignment == "butterfly" and not
-                 _butterfly_flags_match(config, args))):
+                 _butterfly_flags_match(config, args)) or
+                (_checkpoint_alignment(args) == "loco" and not _loco_flags_match(config, args))):
             raise ValueError("evaluation alignment flags do not match checkpoint manifest")
     args.model_path = ensure_model_snapshot(args.model_path)
     args.model_spec = model_spec_from_path(args.model_path)
@@ -1579,6 +1811,8 @@ def main(argv=None):
         source = config.get("calibration_source") or {}
         if source.get("model_identity") is not None and source["model_identity"] != _model_identity(args.model_path):
             raise ValueError("checkpoint model revision differs from requested model")
+        if config.get("alignment") == "loco" and config["loco_model_identity"] != _model_identity(args.model_path):
+            raise ValueError("LoCO checkpoint model revision differs from requested model")
         if config.get("architecture") != _architecture(args).get("architecture"):
             raise ValueError("checkpoint model architecture differs from requested model")
     if args.mode == "sweep":
@@ -1633,6 +1867,10 @@ def main(argv=None):
                        "--butterfly-sweep-tol", str(args.butterfly_sweep_tol)]
             if not args.butterfly_early_stopping:
                 common.append("--no-butterfly-early-stopping")
+        elif args.alignment == "loco":
+            common += ["--alignment", "loco", "--loco-cache-dir", str(args.loco_cache_dir)]
+            for name, value in _loco_options(args).items():
+                common += [_loco_flag(name), str(value)]
         common += ["--spectrum-analysis", args.spectrum_analysis,
                    "--spectrum-layers", ",".join(map(str, args.spectrum_layers))]
         if not args.length_bucketing:
@@ -1675,7 +1913,8 @@ def main(argv=None):
                 args.calibration_jsonl, args.heldout_jsonl = paths
         if args.calibration_jsonl is None:
             prepare_default_texts(args)
-        if args.resume and cache_complete(args, select(args.layers, args.model_spec["num_layers"])):
+        selected = select(args.layers, args.model_spec["num_layers"])
+        if args.resume and cache_complete(args, selected) and not _pending_loco_probes(args, selected):
             print("[calibrate] compatible covariance cache reused", flush=True)
             return
     if args.mode == "eval" and args.resume:
@@ -1708,6 +1947,11 @@ def main(argv=None):
     elif args.mode == "calibrate":
         calibrate(args, model, tokenizer, layers)
     elif args.mode == "compress":
+        if _pending_loco_probes(args, layers):
+            _restore_calibration_paths(args)
+            calibration_args = argparse.Namespace(**vars(args))
+            calibration_args.resume = True
+            calibrate(calibration_args, model, tokenizer, layers)
         compress(args, model, layers)
     else:
         evaluate(args, model, tokenizer, layers)

@@ -1,6 +1,7 @@
 """Small, model-free contracts for activation-aware QJL bundling."""
 
 import copy
+import csv
 import json
 import math
 import sys
@@ -610,6 +611,146 @@ def test_compress_reload_eval_report_smoke(tmp_path, monkeypatch):
                                 "--task", "arc_challenge"])
     with pytest.raises(ValueError, match="saved evaluation settings differ"):
         runner.completed_eval_matches(changed, "D", 2)
+
+
+def test_loco_dense_cayley_covariance_and_factor_reload(tmp_path):
+    from rescode.qjl.activation_alignment import rotate_covariance, rotate_rows
+    from rescode.qjl.activation_loco import LocoInputRotation
+    from rescode.qjl.loco.loco_rotation import apply_loco, prepare_loco, serialize_loco
+
+    generator = torch.Generator().manual_seed(19)
+    u, v = (torch.randn(8, 2, generator=generator) * .13 for _ in range(2))
+    factor = serialize_loco({"loco_u": u, "loco_v": v}, torch.bfloat16)
+    path = tmp_path / "factor.pt"
+    torch.save(factor, path)
+    restored = torch.load(path, weights_only=True)
+    u, v = (factor[k].float() for k in ("loco_u", "loco_v"))
+    k = u @ v.T - v @ u.T
+    eye = torch.eye(8)
+    q = torch.linalg.solve(eye - k, eye + k)
+    x = torch.randn(5, 8, generator=generator)
+    covariance = x.T @ x
+    runtime = prepare_loco(restored, x.device)
+    torch.testing.assert_close(apply_loco(x, runtime), x @ q)
+    torch.testing.assert_close(rotate_rows(x, restored, inverse=True), x @ q.T)
+    torch.testing.assert_close(rotate_covariance(covariance, runtime), q.T @ covariance @ q)
+    torch.testing.assert_close(q.T @ q, eye, atol=5e-7, rtol=5e-7)
+    module = LocoInputRotation(restored)
+    torch.testing.assert_close(module(x), x @ q)
+    assert set(module.state_dict()) == {"u", "v"}
+
+
+def test_case_e_loco_rank_zero_and_shared_cache_smoke(tmp_path, monkeypatch):
+    from rescode.qjl import activation_loco as loco
+    from rescode.qjl.activation_alignment import rotate_rows
+    from rescode.qjl.activation_bundle_model import loco_rotation_path
+
+    model = TinyModel()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    cal = calibration()
+    for split in ("calibration", "heldout"):
+        torch.save(cal, cache / f"{split}_layer_0.pt")
+        (tmp_path / f"{split}.jsonl").write_text(json.dumps({"text": split}) + "\n")
+    common = ["--model-path", str(tmp_path / "model"), "--cache-dir", str(cache),
+              "--calibration-jsonl", str(tmp_path / "calibration.jsonl"), "--heldout-jsonl", str(tmp_path / "heldout.jsonl"),
+              "--layers", "0", "--group-size", "3", "--ranks", "0,2",
+              "--cases", "E", "--backend", "reference", "--resume"]
+
+    def arguments(name, *extra, mode="compress"):
+        return runner.arguments(["--mode", mode, "--output-dir", str(tmp_path / name), *common, *extra])
+
+    baseline = arguments("baseline")
+    runner.atomic_json(cache / "calibration_manifest.json", runner._cache_source(baseline, [0]))
+    probe = runner._loco_probe_path(baseline, 0)
+    probe.parent.mkdir()
+    torch.save(dict(layer=0, identity=runner._loco_probe_identity(baseline),
+                    probes={0: torch.randn(4, 8).bfloat16()}), probe)
+    calls = []
+    original_fit = loco.fit_loco_gpa
+
+    def fit(*args, **kwargs):
+        calls.append(kwargs["expert_ids"])
+        return original_fit(*args, **kwargs)
+
+    monkeypatch.setattr(loco, "fit_loco_gpa", fit)
+    zero = arguments("zero", "--alignment", "loco", "--rotation-rank", "0")
+    for args in (baseline, zero):
+        runner.compress(args, copy.deepcopy(model), [0])
+    assert not calls
+    assert not loco_rotation_path(zero.checkpoint_dir, 0).exists()
+    manifests = [json.loads((a.checkpoint_dir / "manifest.json").read_text()) for a in (baseline, zero)]
+    assert manifests[0] == manifests[1]
+    for rank in (0, 2):
+        names = (f"base_E_r{rank}_layer_0.pt", f"factor_E_r{rank}_layer_0.pt")
+        for name in names:
+            assert (baseline.checkpoint_dir / name).read_bytes() == (zero.checkpoint_dir / name).read_bytes()
+        assert checkpoint_sizes(baseline.checkpoint_dir, manifests[0], "E", rank) == checkpoint_sizes(
+            zero.checkpoint_dir, manifests[1], "E", rank)
+
+    settings = ["--alignment", "loco", "--rotation-rank", "4", "--loco-outer-iters", "2", "--loco-inner-steps", "3"]
+    aligned = arguments("aligned", *settings)
+    singleton, _ = loco.fit_group([torch.ones(6, 8)], [9],
+                                  {"loco": loco.identity(runner._loco_options(aligned), .94)}, 0, "gate")
+    assert not singleton["rotations"] and not calls
+    runner.compress(aligned, copy.deepcopy(model), [0])
+    assert len(calls) == 6
+    assert len(list(aligned.loco_cache_dir.glob("*.pt"))) == 6
+    assert loco_rotation_path(aligned.checkpoint_dir, 0).is_file()
+    frozen = loco_rotation_path(aligned.checkpoint_dir, 0).read_bytes()
+    runner.compress(aligned, copy.deepcopy(model), [0])
+    runner.compress(arguments("other_residual", *settings, "--ranks", "1,3"), copy.deepcopy(model), [0])
+    assert len(calls) == 6 and loco_rotation_path(aligned.checkpoint_dir, 0).read_bytes() == frozen
+    runner.compress(arguments("other_seed", *settings, "--loco-seed", "43"), copy.deepcopy(model), [0])
+    assert len(calls) == 12
+
+    manifest = json.loads((aligned.checkpoint_dir / "manifest.json").read_text())
+    with (aligned.output_dir / "per_expert.csv").open(newline="") as handle:
+        runner._report_loco_comparison(zero.output_dir, manifest, list(csv.DictReader(handle)), aligned.output_dir)
+    assert "loco_residual_weight_ratio" in (aligned.output_dir / "loco_vs_identity.csv").read_text()
+    rotation = torch.load(loco_rotation_path(aligned.checkpoint_dir, 0), weights_only=True)
+    base = torch.load(aligned.checkpoint_dir / "base_E_r2_layer_0.pt", weights_only=True)
+    factors = torch.load(aligned.checkpoint_dir / "factor_E_r2_layer_0.pt", weights_only=True)
+    loaded = copy.deepcopy(model)
+    block = loaded.model.layers[0].mlp
+    router, shared, top_k = block.gate, block.shared_expert, block.top_k
+    load_checkpoint(loaded, aligned.checkpoint_dir, "E", "reference", 2)
+    assert block.gate is router and block.shared_expert is shared and block.top_k == top_k
+    for key, part in base["projections"].items():
+        rotations = rotation["projections"][key]["rotations"]
+        assert "rotations" not in part
+        assert rotation["projections"][key]["groups"] == part["groups"]
+        assert set(rotations) == {i for group in part["groups"] for i in group[1:]}
+        assert all(r["loco_u"].dtype is torch.bfloat16 for r in rotations.values())
+    x = torch.randn(4, 8).bfloat16()
+    buffers = {}
+    expert = 0
+    for key, part in base["projections"].items():
+        linear = block._compact_experts[expert].bases[key]
+        width = part["shape"][1]
+        code = unpack_signs(part["sketches"][part["group_id"][expert]], part["d"])
+        dense = part["scales"][expert][:, None] * unscaled_base(code, linear.bank.get(width, x.device),
+                                                                 qjl_correction=False)
+        uv = factors["projections"][key][expert]
+        q = rotation["projections"][key]["rotations"].get(expert)
+        buffers[key] = rotate_rows(dense + uv["u"].float() @ uv["v"].float(), q, inverse=True)
+        sample = x if key != "down" else torch.randn(4, 6).bfloat16()
+        torch.testing.assert_close(block._compact_experts[expert]._projection(key, sample).float(),
+                                   sample.float() @ buffers[key].T, atol=.04, rtol=.04)
+    expected = (torch.nn.functional.silu(x.float() @ buffers["gate"].T) *
+                (x.float() @ buffers["up"].T)) @ buffers["down"].T
+    torch.testing.assert_close(block._compact_experts[expert](x).float(), expected, atol=.03, rtol=.04)
+    size = checkpoint_sizes(aligned.checkpoint_dir, manifest, "E", 2)
+    expected_bytes = sum(value.numel() * value.element_size() for part in rotation["projections"].values()
+                         for f in part["rotations"].values() for value in (f["loco_u"], f["loco_v"]))
+    assert size["loco_rotation_factor_bytes"] == expected_bytes
+    assert size["effective_bpw"] == 8 * size["actual_checkpoint_bytes"] / size["routed_weight_count"]
+    assert "loco_base_heldout_ffn_relative_l2" in (aligned.output_dir / "per_expert.csv").read_text()
+    eval_args = arguments("aligned", "--case", "E", "--rank", "2", mode="eval")
+    assert eval_args.alignment == "loco" and eval_args.rotation_rank == 4 and eval_args.loco_inner_steps == 3
+    with pytest.raises(ValueError, match="evaluation alignment flags"):
+        runner.main(["--mode", "eval", "--case", "E", "--output-dir", str(aligned.output_dir),
+                     "--loco-seed", "43"])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton parity requires CUDA")

@@ -191,3 +191,5 @@ replaced unless explicitly requested with `--overwrite`.
 
 For the expert-specific BF16 base / QJL residual alpha sweep, see
 [`RESIDUAL_SCALE_SWEEP.md`](RESIDUAL_SCALE_SWEEP.md).
+[Case E with Weight LoCO](CASE_E_LOCO.md) covers rotation and residual sweeps,
+the rotation-rank-zero control, checkpoint-only evaluation and storage accounting.

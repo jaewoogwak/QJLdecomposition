@@ -19,6 +19,7 @@ import torch
 from tqdm import tqdm
 
 FORMAT = "activation-routed-covariance-v2"
+LOCO_PROBE_LIMIT = 128
 
 
 def atomic_torch(path: Path, value):
@@ -87,10 +88,13 @@ def get_execution_device(module):
 class RoutedLayerCovariance:
     """GPU FP32 uncentered moments from actual routed expert inputs."""
 
-    def __init__(self, block, *, profile=False):
+    def __init__(self, block, *, profile=False, covariance=True, probe_limit=0):
         self.block = block
         self.n_experts = len(block.experts)
         self.profile = profile
+        self.covariance = covariance
+        self.probe_limit = probe_limit
+        self.probes = {}
         self.mask = None
         self.selected = None
         self.sums = {"gate": {}, "down": {}}
@@ -101,8 +105,9 @@ class RoutedLayerCovariance:
         for expert_id, expert in enumerate(block.experts):
             self.handles.append(expert.gate_proj.register_forward_pre_hook(
                 self._input_hook(expert_id, "gate")))
-            self.handles.append(expert.down_proj.register_forward_pre_hook(
-                self._input_hook(expert_id, "down")))
+            if covariance:
+                self.handles.append(expert.down_proj.register_forward_pre_hook(
+                    self._input_hook(expert_id, "down")))
 
     def begin_batch(self, attention_mask):
         self.mask = attention_mask.reshape(-1).bool()
@@ -131,9 +136,17 @@ class RoutedLayerCovariance:
             if token.numel() != x.shape[0]:
                 raise RuntimeError("routed input order differs from router selection")
             valid = self.mask[token].to(x.device)
-            x = x[valid].detach().float()
+            x = x[valid].detach()
             if not x.numel():
                 return
+            if projection == "gate" and self.probe_limit:
+                parts = self.probes.setdefault(expert_id, [])
+                remaining = self.probe_limit - sum(len(part) for part in parts)
+                if remaining > 0:
+                    parts.append(x[:remaining].to(device="cpu", dtype=torch.bfloat16, copy=True))
+            if not self.covariance:
+                return
+            x = x.float()
             sums = self.sums[projection]
             if expert_id not in sums:
                 sums[expert_id] = torch.zeros(x.shape[1], x.shape[1],
@@ -183,6 +196,13 @@ class RoutedLayerCovariance:
                 "profile": {"covariance_addmm_seconds": accumulation_seconds,
                             "covariance_transfer_seconds": transfer_seconds}}
 
+    def probe_snapshot(self):
+        probes = {i: torch.cat(parts) for i, parts in self.probes.items()}
+        for i, count in enumerate(self.expected_total.tolist()):
+            if min(count, self.probe_limit) != (len(probes[i]) if i in probes else 0):
+                raise RuntimeError(f"held-out probe count differs from routed count for expert {i}")
+        return probes
+
     def close(self):
         for handle in self.handles:
             handle.remove()
@@ -221,7 +241,7 @@ def _disk_hidden_paths(directory, count):
 
 @torch.no_grad()
 def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="auto",
-                      resume=False, profile=False, progress=print):
+                      resume=False, profile=False, progress=print, probe_paths=None, probe_identity=None):
     """Process every batch through layer 0, then layer 1, and so on.
 
     Completed covariance files are never recomputed on resume. In-memory
@@ -237,6 +257,14 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
     if mode not in ("gpu", "cpu", "disk"):
         raise ValueError(f"unknown hidden cache mode: {mode}")
     current = {split: None for split in batches}
+    starts = dict.fromkeys(batches, 0)
+    if resume:
+        for split, split_batches in batches.items():
+            for prior in reversed(range(min(selected))):
+                cached = _disk_hidden_paths(_hidden_dir(cache_dir, split, prior), len(split_batches))
+                if cached is not None:
+                    current[split], starts[split] = cached, prior + 1
+                    break
     profiles = []
     bar = (tqdm(total=(max(selected) + 1) * sum(len(items) for items in batches.values()),
                 desc="[calibrate]", unit="batch", dynamic_ncols=True,
@@ -246,12 +274,18 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
         layer = backbone.layers[layer_idx]
         next_hidden = {}
         for split, split_batches in batches.items():
+            if layer_idx < starts[split]:
+                next_hidden[split] = current[split]
+                if bar is not None:
+                    bar.update(len(split_batches))
+                continue
             cov_path = cache_dir / f"{split}_layer_{layer_idx}.pt"
             completed_cov = layer_idx not in selected or (resume and cov_path.is_file())
+            probe_path = (probe_paths or {}).get(layer_idx) if split == "heldout" else None
             output_dir = _hidden_dir(cache_dir, split, layer_idx)
             ready_hidden = (_disk_hidden_paths(output_dir, len(split_batches))
                             if mode == "disk" and resume else None)
-            if ready_hidden is not None and completed_cov:
+            if ready_hidden is not None and completed_cov and probe_path is None:
                 next_hidden[split] = ready_hidden
                 if bar is not None:
                     bar.set_description_str(f"[calibrate] {split} layer {layer_idx}", refresh=False)
@@ -259,8 +293,9 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
                 else:
                     progress(f"[calibrate] {split} layer {layer_idx}: resumed hidden state")
                 continue
-            collector = (RoutedLayerCovariance(layer.mlp, profile=profile)
-                         if layer_idx in selected and not completed_cov else None)
+            collector = (RoutedLayerCovariance(layer.mlp, profile=profile, covariance=not completed_cov,
+                                              probe_limit=LOCO_PROBE_LIMIT if probe_path else 0)
+                         if not completed_cov or probe_path is not None else None)
             if mode == "disk":
                 shutil.rmtree(output_dir, ignore_errors=True)
                 output_dir.mkdir(parents=True)
@@ -311,9 +346,12 @@ def collect_layerwise(backbone, batches, layers, cache_dir, *, hidden_cache="aut
                     else:
                         progress(f"[calibrate] {split} layer {layer_idx}: "
                                  f"{batch_id + 1}/{len(split_batches)}", flush=True)
-                snapshot = collector.snapshot() if collector is not None else None
+                snapshot = collector.snapshot() if not completed_cov else None
                 if snapshot is not None:
                     atomic_torch(cov_path, snapshot)
+                if probe_path is not None:
+                    atomic_torch(probe_path, {"identity": probe_identity, "layer": layer_idx,
+                                             "probes": collector.probe_snapshot()})
                 if mode == "disk":
                     (output_dir / "COMPLETE").write_text(str(len(outputs)))
                 next_hidden[split] = outputs
