@@ -1,0 +1,212 @@
+{
+  "case": "E",
+  "rank": 64,
+  "request_signature": {
+    "case": "E",
+    "rank": 64,
+    "task": "arc_easy,arc_challenge,hellaswag",
+    "eval_limit": 0,
+    "eval_batch_size": 16,
+    "backend": "triton",
+    "model_path": "/home/jaewoo/models/OLMoE-1B-7B-0125-Instruct",
+    "model_identity": {
+      "config.json": "272998dd7ba4846dcc682f0b5a46144f4bcd9dde8e94d2f17bd8e5cf2f23d6ce",
+      "model.safetensors.index.json": "0e2e1e0d8d357ac7af817cff28410c3dbad398f060c517a433e4076b2aae5579",
+      "hub_revision": "b89a7c4bc24fb9e55ce2543c9458ce0ca5c4650e",
+      "weight_shards": [
+        {
+          "name": "model-00001-of-00003.safetensors",
+          "bytes": 4997744872,
+          "etag": "61874210ca7c360f43f8c622cecc12441083d40190eae3b56bc9d6e1c0a30c1e"
+        },
+        {
+          "name": "model-00002-of-00003.safetensors",
+          "bytes": 4997235176,
+          "etag": "c523a43b8a17269d5fab33395048a83633f4d1d89c1958570cea738e2bbe80c9"
+        },
+        {
+          "name": "model-00003-of-00003.safetensors",
+          "bytes": 3843741912,
+          "etag": "97ae01e3519c52e63a018bca96ab17a89c4cd5cab1c6d742efed0fa5c0e2bb17"
+        }
+      ]
+    },
+    "architecture": {
+      "model_type": "olmoe",
+      "num_layers": 16,
+      "num_experts": 64,
+      "top_k": 8,
+      "hidden_size": 2048,
+      "intermediate_size": 1024,
+      "projection_shapes": {
+        "gate": [
+          1024,
+          2048
+        ],
+        "up": [
+          1024,
+          2048
+        ],
+        "down": [
+          2048,
+          1024
+        ]
+      },
+      "shared_expert": false,
+      "norm_topk_prob": false,
+      "activation": "silu"
+    },
+    "checkpoint_dir": "/home/jaewoo/dev/QJLdecomposition/results/olmoe/casee_loco_k4_q256/checkpoint",
+    "checkpoint_manifest_sha256": "d72bca8f20cfe1d7520dd6b8721d73916494ed3f076033d75e5069a45e606720",
+    "loco_rotation_shards": [
+      [
+        125917547,
+        1797350619107830446
+      ],
+      [
+        125917547,
+        1797350910926705630
+      ],
+      [
+        125917547,
+        1797351201402199361
+      ],
+      [
+        125917547,
+        1797351491508372498
+      ],
+      [
+        125917547,
+        1797351778178806820
+      ],
+      [
+        125917547,
+        1797352058658534091
+      ],
+      [
+        125917547,
+        1797352337082342695
+      ],
+      [
+        125917547,
+        1797352617528557659
+      ],
+      [
+        125917547,
+        1797352904519964476
+      ],
+      [
+        125917547,
+        1797353194802075612
+      ],
+      [
+        125917841,
+        1797353481470873130
+      ],
+      [
+        125917841,
+        1797353766468872486
+      ],
+      [
+        125917841,
+        1797354051741995937
+      ],
+      [
+        125917841,
+        1797354337599047968
+      ],
+      [
+        125917841,
+        1797354610526592102
+      ],
+      [
+        125917841,
+        1797354867043424569
+      ]
+    ]
+  },
+  "task": "arc_easy,arc_challenge,hellaswag",
+  "eval_limit": 0,
+  "eval_batch_size": 16,
+  "backend": "triton",
+  "evaluation_wall_seconds": 10948.67403525801,
+  "task_summary": {
+    "tasks": [
+      [
+        "arc_easy",
+        0.38257575757575757,
+        0.36742424242424243
+      ],
+      [
+        "arc_challenge",
+        0.21331058020477817,
+        0.24061433447098976
+      ],
+      [
+        "hellaswag",
+        0.2920732921728739,
+        0.320354511053575
+      ]
+    ],
+    "avg": 0.2959865433178032,
+    "avg_norm_strict": 0.30946436264960236,
+    "avg_norm": 0.30946436264960236,
+    "avg_norm_uses_fallback": []
+  },
+  "inference_latency_ms_per_forward": 910.7903850187237,
+  "task_results": {
+    "hellaswag": {
+      "acc,none": 0.2920732921728739,
+      "acc_stderr,none": 0.004537865171414019,
+      "acc_norm,none": 0.320354511053575,
+      "acc_norm_stderr,none": 0.004656591678606785
+    },
+    "arc_challenge": {
+      "acc,none": 0.21331058020477817,
+      "acc_stderr,none": 0.011970971742326334,
+      "acc_norm,none": 0.24061433447098976,
+      "acc_norm_stderr,none": 0.012491468532390571
+    },
+    "arc_easy": {
+      "acc,none": 0.38257575757575757,
+      "acc_stderr,none": 0.009972837790531477,
+      "acc_norm,none": 0.36742424242424243,
+      "acc_norm_stderr,none": 0.009892552616211558
+    }
+  },
+  "storage": {
+    "shared_sketch_bytes": 402653184,
+    "row_scale_bytes": 16777216,
+    "lowrank_residual_bytes": 1207959552,
+    "alignment_bytes": 2013265920,
+    "alignment_parameter_count": 0,
+    "loco_rotation_factor_bytes": 2013265920,
+    "loco_rotation_parameter_count": 1006632960,
+    "alignment_bpw": 2.5,
+    "actual_checkpoint_bytes": 3645021080,
+    "metadata_and_container_bytes": 4365208,
+    "routed_weight_count": 6442450944,
+    "effective_bpw": 4.52625388900439,
+    "expert_compression_ratio": 3.534932063547901,
+    "bf16_storage_reduction": 0.7171091319372256,
+    "original_model_checkpoint_bytes": 13838721960,
+    "estimated_full_model_checkpoint_bytes": 4598841152,
+    "whole_model_storage_reduction": 0.6676831021468113
+  },
+  "runtime": {
+    "gpu_shared_sketch_bytes": 402653184,
+    "gpu_row_scale_bytes": 16777216,
+    "gpu_lowrank_bytes": 1207959552,
+    "gpu_projection_bytes": 20971520,
+    "gpu_alignment_bytes": 2279342080,
+    "gpu_loco_factor_bytes": 2013265920,
+    "gpu_loco_runtime_cache_bytes": 266076160,
+    "gpu_compact_total_bytes": 3927703552
+  },
+  "gpu_process_allocated_bytes": [
+    4889645568
+  ],
+  "gpu_process_peak_allocated_bytes": [
+    5614069248
+  ]
+}

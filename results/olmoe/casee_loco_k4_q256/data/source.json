@@ -1,0 +1,7 @@
+{
+  "dataset": "wikitext-103-raw-v1",
+  "calibration_split": "train",
+  "heldout_split": "validation",
+  "calibration_size": 512,
+  "heldout_size": 128
+}

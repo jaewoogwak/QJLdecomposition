@@ -1,0 +1,212 @@
+{
+  "case": "E",
+  "rank": 0,
+  "request_signature": {
+    "case": "E",
+    "rank": 0,
+    "task": "arc_easy,arc_challenge,hellaswag",
+    "eval_limit": 0,
+    "eval_batch_size": 16,
+    "backend": "triton",
+    "model_path": "/home/jaewoo/models/OLMoE-1B-7B-0125-Instruct",
+    "model_identity": {
+      "config.json": "272998dd7ba4846dcc682f0b5a46144f4bcd9dde8e94d2f17bd8e5cf2f23d6ce",
+      "model.safetensors.index.json": "0e2e1e0d8d357ac7af817cff28410c3dbad398f060c517a433e4076b2aae5579",
+      "hub_revision": "b89a7c4bc24fb9e55ce2543c9458ce0ca5c4650e",
+      "weight_shards": [
+        {
+          "name": "model-00001-of-00003.safetensors",
+          "bytes": 4997744872,
+          "etag": "61874210ca7c360f43f8c622cecc12441083d40190eae3b56bc9d6e1c0a30c1e"
+        },
+        {
+          "name": "model-00002-of-00003.safetensors",
+          "bytes": 4997235176,
+          "etag": "c523a43b8a17269d5fab33395048a83633f4d1d89c1958570cea738e2bbe80c9"
+        },
+        {
+          "name": "model-00003-of-00003.safetensors",
+          "bytes": 3843741912,
+          "etag": "97ae01e3519c52e63a018bca96ab17a89c4cd5cab1c6d742efed0fa5c0e2bb17"
+        }
+      ]
+    },
+    "architecture": {
+      "model_type": "olmoe",
+      "num_layers": 16,
+      "num_experts": 64,
+      "top_k": 8,
+      "hidden_size": 2048,
+      "intermediate_size": 1024,
+      "projection_shapes": {
+        "gate": [
+          1024,
+          2048
+        ],
+        "up": [
+          1024,
+          2048
+        ],
+        "down": [
+          2048,
+          1024
+        ]
+      },
+      "shared_expert": false,
+      "norm_topk_prob": false,
+      "activation": "silu"
+    },
+    "checkpoint_dir": "/home/jaewoo/dev/QJLdecomposition/results/olmoe/casee_loco_k4_q256/checkpoint",
+    "checkpoint_manifest_sha256": "d72bca8f20cfe1d7520dd6b8721d73916494ed3f076033d75e5069a45e606720",
+    "loco_rotation_shards": [
+      [
+        125917547,
+        1797350619107830446
+      ],
+      [
+        125917547,
+        1797350910926705630
+      ],
+      [
+        125917547,
+        1797351201402199361
+      ],
+      [
+        125917547,
+        1797351491508372498
+      ],
+      [
+        125917547,
+        1797351778178806820
+      ],
+      [
+        125917547,
+        1797352058658534091
+      ],
+      [
+        125917547,
+        1797352337082342695
+      ],
+      [
+        125917547,
+        1797352617528557659
+      ],
+      [
+        125917547,
+        1797352904519964476
+      ],
+      [
+        125917547,
+        1797353194802075612
+      ],
+      [
+        125917841,
+        1797353481470873130
+      ],
+      [
+        125917841,
+        1797353766468872486
+      ],
+      [
+        125917841,
+        1797354051741995937
+      ],
+      [
+        125917841,
+        1797354337599047968
+      ],
+      [
+        125917841,
+        1797354610526592102
+      ],
+      [
+        125917841,
+        1797354867043424569
+      ]
+    ]
+  },
+  "task": "arc_easy,arc_challenge,hellaswag",
+  "eval_limit": 0,
+  "eval_batch_size": 16,
+  "backend": "triton",
+  "evaluation_wall_seconds": 10783.589316817932,
+  "task_summary": {
+    "tasks": [
+      [
+        "arc_easy",
+        0.281986531986532,
+        0.28619528619528617
+      ],
+      [
+        "arc_challenge",
+        0.19197952218430034,
+        0.24146757679180889
+      ],
+      [
+        "hellaswag",
+        0.2635929097789285,
+        0.2771360286795459
+      ]
+    ],
+    "avg": 0.2458529879832536,
+    "avg_norm_strict": 0.2682662972222137,
+    "avg_norm": 0.2682662972222137,
+    "avg_norm_uses_fallback": []
+  },
+  "inference_latency_ms_per_forward": 810.2292156545445,
+  "task_results": {
+    "hellaswag": {
+      "acc,none": 0.2635929097789285,
+      "acc_stderr,none": 0.004396806562351298,
+      "acc_norm,none": 0.2771360286795459,
+      "acc_norm_stderr,none": 0.0044666950236778545
+    },
+    "arc_challenge": {
+      "acc,none": 0.19197952218430034,
+      "acc_stderr,none": 0.011509598906598095,
+      "acc_norm,none": 0.24146757679180889,
+      "acc_norm_stderr,none": 0.012506564839739429
+    },
+    "arc_easy": {
+      "acc,none": 0.281986531986532,
+      "acc_stderr,none": 0.009233124071053646,
+      "acc_norm,none": 0.28619528619528617,
+      "acc_norm_stderr,none": 0.009274470774627728
+    }
+  },
+  "storage": {
+    "shared_sketch_bytes": 402653184,
+    "row_scale_bytes": 16777216,
+    "lowrank_residual_bytes": 0,
+    "alignment_bytes": 2013265920,
+    "alignment_parameter_count": 0,
+    "loco_rotation_factor_bytes": 2013265920,
+    "loco_rotation_parameter_count": 1006632960,
+    "alignment_bpw": 2.5,
+    "actual_checkpoint_bytes": 2436965080,
+    "metadata_and_container_bytes": 4268760,
+    "routed_weight_count": 6442450944,
+    "effective_bpw": 3.026134123404821,
+    "expert_compression_ratio": 5.287273910383648,
+    "bf16_storage_reduction": 0.8108666172871987,
+    "original_model_checkpoint_bytes": 13838721960,
+    "estimated_full_model_checkpoint_bytes": 3390785152,
+    "whole_model_storage_reduction": 0.7549784465790366
+  },
+  "runtime": {
+    "gpu_shared_sketch_bytes": 402653184,
+    "gpu_row_scale_bytes": 16777216,
+    "gpu_lowrank_bytes": 0,
+    "gpu_projection_bytes": 20971520,
+    "gpu_alignment_bytes": 2279342080,
+    "gpu_loco_factor_bytes": 2013265920,
+    "gpu_loco_runtime_cache_bytes": 266076160,
+    "gpu_compact_total_bytes": 2719744000
+  },
+  "gpu_process_allocated_bytes": [
+    3681686016
+  ],
+  "gpu_process_peak_allocated_bytes": [
+    4406109696
+  ]
+}

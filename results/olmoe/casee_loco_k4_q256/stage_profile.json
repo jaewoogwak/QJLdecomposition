@@ -1,0 +1,1067 @@
+{
+  "calibration": {
+    "backend": "layerwise",
+    "hidden_cache": "cpu",
+    "wall_seconds": 70.86029802507255,
+    "layers": [
+      {
+        "split": "calibration",
+        "layer": 0,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.20243807206861675,
+        "wall_seconds": 4.391769187990576,
+        "covariance_reused": false,
+        "forward_seconds": 2.8268692936981097,
+        "hidden_cache_seconds": 0.03659221553243697,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 4974055424,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.43272994307335466,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2357198848
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 0,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.4642066389787942,
+        "covariance_reused": false,
+        "forward_seconds": 0.5108692166395485,
+        "hidden_cache_seconds": 0.012053716811351478,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 6464479232,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.4075567149557173,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 1,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.1969999891007319,
+        "wall_seconds": 2.8330700680380687,
+        "covariance_reused": false,
+        "forward_seconds": 1.88214698061347,
+        "hidden_cache_seconds": 0.038678547949530184,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 7576436736,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16625497001223266,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 1,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.283807729021646,
+        "covariance_reused": false,
+        "forward_seconds": 0.4898361840751022,
+        "hidden_cache_seconds": 0.01004882447887212,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 7576436736,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.19474716705735773,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 2,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.5479454450542107,
+        "wall_seconds": 2.6653781359782442,
+        "covariance_reused": false,
+        "forward_seconds": 1.9088719608262181,
+        "hidden_cache_seconds": 0.039973100763745606,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 8591720448,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16587605501990765,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 2,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.1939711730228737,
+        "covariance_reused": false,
+        "forward_seconds": 0.4896288471063599,
+        "hidden_cache_seconds": 0.010867961100302637,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 8591720448,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.1670994709711522,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 3,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.38658624596428126,
+        "wall_seconds": 2.6371371489949524,
+        "covariance_reused": false,
+        "forward_seconds": 1.8770927407313138,
+        "hidden_cache_seconds": 0.03748768090736121,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 8909598720,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.165204142103903,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 3,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.2303015580400825,
+        "covariance_reused": false,
+        "forward_seconds": 0.49679400387685746,
+        "hidden_cache_seconds": 0.0103859540540725,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 9068580864,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.19425650604534894,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 4,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.3734020279953256,
+        "wall_seconds": 2.6278007649816573,
+        "covariance_reused": false,
+        "forward_seconds": 1.8751539927907288,
+        "hidden_cache_seconds": 0.03687926020938903,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 9735106560,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16511698195245117,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 4,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.2425531139597297,
+        "covariance_reused": false,
+        "forward_seconds": 0.507162400172092,
+        "hidden_cache_seconds": 0.00996960885822773,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 9856479232,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.18864925496745855,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 5,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.5427789259701967,
+        "wall_seconds": 2.6340454949531704,
+        "covariance_reused": false,
+        "forward_seconds": 1.8776662305463105,
+        "hidden_cache_seconds": 0.04225164884701371,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 10862473216,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16541759192477912,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 5,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.2166815180098638,
+        "covariance_reused": false,
+        "forward_seconds": 0.4899142301874235,
+        "hidden_cache_seconds": 0.01179394603241235,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 10862473216,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.1952452400000766,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 6,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.38404558703769,
+        "wall_seconds": 2.631762878037989,
+        "covariance_reused": false,
+        "forward_seconds": 1.8700521567370743,
+        "hidden_cache_seconds": 0.038586528156884015,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 11851984896,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.1675790420267731,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 6,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.1859144429909065,
+        "covariance_reused": false,
+        "forward_seconds": 0.4969713039463386,
+        "hidden_cache_seconds": 0.010658790008164942,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 11851984896,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.1687606400810182,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 7,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.49092154507525265,
+        "wall_seconds": 2.6470439329277724,
+        "covariance_reused": false,
+        "forward_seconds": 1.8910867320373654,
+        "hidden_cache_seconds": 0.040784687735140324,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 12212719616,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16703693894669414,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 7,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.226324987015687,
+        "covariance_reused": false,
+        "forward_seconds": 0.4936012279940769,
+        "hidden_cache_seconds": 0.010872444021515548,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 12350869504,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.19078563200309873,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 8,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.5412920369999483,
+        "wall_seconds": 2.6133276560576633,
+        "covariance_reused": false,
+        "forward_seconds": 1.8685460566775873,
+        "hidden_cache_seconds": 0.04006782849319279,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 13193015296,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16507784696295857,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 8,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.2232903689146042,
+        "covariance_reused": false,
+        "forward_seconds": 0.49240191001445055,
+        "hidden_cache_seconds": 0.010797203052788973,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 13193015296,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.19391990499570966,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 9,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.4248436769703403,
+        "wall_seconds": 2.6840888740262017,
+        "covariance_reused": false,
+        "forward_seconds": 1.8631693373899907,
+        "hidden_cache_seconds": 0.0404592048143968,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 14165495808,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16808775893878192,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 9,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.2208531859796494,
+        "covariance_reused": false,
+        "forward_seconds": 0.5015093509573489,
+        "hidden_cache_seconds": 0.011435916065238416,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 14165495808,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.19313840894028544,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 10,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.39921154908370227,
+        "wall_seconds": 2.6177500119665638,
+        "covariance_reused": false,
+        "forward_seconds": 1.8664489169605076,
+        "hidden_cache_seconds": 0.0384367941878736,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 15159742464,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16549472406040877,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 10,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.1971189560135826,
+        "covariance_reused": false,
+        "forward_seconds": 0.48866882792208344,
+        "hidden_cache_seconds": 0.009974782122299075,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 15159742464,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.1669559369329363,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 11,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.5727732380619273,
+        "wall_seconds": 2.633566172909923,
+        "covariance_reused": false,
+        "forward_seconds": 1.8834244479658082,
+        "hidden_cache_seconds": 0.037493773619644344,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 15516246016,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16836994502227753,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 11,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.2177073470083997,
+        "covariance_reused": false,
+        "forward_seconds": 0.4930171489249915,
+        "hidden_cache_seconds": 0.010118222911842167,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 15662784512,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.19252968905493617,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 12,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.4125673930393532,
+        "wall_seconds": 2.6505884861107916,
+        "covariance_reused": false,
+        "forward_seconds": 1.8822084529092535,
+        "hidden_cache_seconds": 0.03882811625953764,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 16505171968,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16771859000436962,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 12,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.2116950779454783,
+        "covariance_reused": false,
+        "forward_seconds": 0.4973433518316597,
+        "hidden_cache_seconds": 0.010734785813838243,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 16505171968,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.18912196904420853,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 13,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.39672840398270637,
+        "wall_seconds": 2.6244851499795914,
+        "covariance_reused": false,
+        "forward_seconds": 1.8708930485881865,
+        "hidden_cache_seconds": 0.040804897784255445,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 17479028736,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.1650679090525955,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 13,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.215159724932164,
+        "covariance_reused": false,
+        "forward_seconds": 0.491323743830435,
+        "hidden_cache_seconds": 0.01190310379024595,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 17479028736,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.19113669591024518,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 14,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.4436495009576902,
+        "wall_seconds": 2.6339877520222217,
+        "covariance_reused": false,
+        "forward_seconds": 1.8716864180751145,
+        "hidden_cache_seconds": 0.04052586678881198,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 18464501760,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16552783595398068,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 14,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.2006785339908674,
+        "covariance_reused": false,
+        "forward_seconds": 0.49533388519193977,
+        "hidden_cache_seconds": 0.010847038007341325,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 18464501760,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.16635165899060667,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "calibration",
+        "layer": 15,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.37162142409943044,
+        "wall_seconds": 2.625280548003502,
+        "covariance_reused": false,
+        "forward_seconds": 1.871884245192632,
+        "hidden_cache_seconds": 0.037889596074819565,
+        "hidden_cache_bytes": 289669120,
+        "cpu_peak_rss_bytes": 18816307200,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.1656460170634091,
+        "gpu_peak_allocated_bytes": [
+          2335643136
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      },
+      {
+        "split": "heldout",
+        "layer": 15,
+        "execution_device": "cuda:0",
+        "layer_transfer_seconds": 0.0,
+        "wall_seconds": 1.2284076259238645,
+        "covariance_reused": false,
+        "forward_seconds": 0.49511654709931463,
+        "hidden_cache_seconds": 0.009888683911412954,
+        "hidden_cache_bytes": 78249984,
+        "cpu_peak_rss_bytes": 18958782464,
+        "covariance_addmm_seconds": 0.0,
+        "covariance_transfer_seconds": 0.19246631604619324,
+        "gpu_peak_allocated_bytes": [
+          2303490048
+        ],
+        "gpu_peak_reserved_bytes": [
+          2359296000
+        ]
+      }
+    ],
+    "cpu_peak_rss_bytes": 18958782464,
+    "cache_bytes": 43485808912
+  },
+  "compression_stage_seconds": {
+    "loco_fitting_seconds": 2208.8537591058994,
+    "checkpoint_io_seconds": 11.24320129910484
+  },
+  "compression_svd_calls": {},
+  "loco_layers": [
+    {
+      "layer": 0,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15681750302,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 78.14868040394784,
+      "optimization_backward_seconds": 53.50013605451585,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015455520048737516,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 1,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 81.31034352350235,
+      "optimization_backward_seconds": 55.84799775207043,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.01538640008866787,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 2,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 80.5504462966919,
+      "optimization_backward_seconds": 55.28112848877907,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015507360056042672,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 3,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 80.3500421380997,
+      "optimization_backward_seconds": 55.185686602830884,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015490528002381324,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 4,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 78.5506257326603,
+      "optimization_backward_seconds": 53.89818402385712,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015271552056074139,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 5,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 74.93280148100851,
+      "optimization_backward_seconds": 51.34572977423668,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015419807910919191,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 6,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 73.82618319773674,
+      "optimization_backward_seconds": 50.51847689664364,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.01534665602445602,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 7,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 74.79612349271774,
+      "optimization_backward_seconds": 51.217807958006865,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015388192012906076,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 8,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 78.6233695485592,
+      "optimization_backward_seconds": 53.754953093409526,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.01538847993314266,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 9,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 80.35245700693132,
+      "optimization_backward_seconds": 55.14726624000072,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.01546608002483845,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 10,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 78.30974858117104,
+      "optimization_backward_seconds": 53.75599395561219,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.01552761597931385,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 11,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 77.52099119758608,
+      "optimization_backward_seconds": 53.232161163210876,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015293088063597682,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 12,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 77.7682199356556,
+      "optimization_backward_seconds": 53.39679492223262,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015392223939299583,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 13,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 78.00806783843042,
+      "optimization_backward_seconds": 53.62701750254631,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015327871993184092,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 14,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 70.69679911923407,
+      "optimization_backward_seconds": 48.71720684552193,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015278912127017976,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    },
+    {
+      "layer": 15,
+      "execution_device": "cuda",
+      "loco_layer_residency_requested": "auto",
+      "loco_layer_residency_used": "layer",
+      "loco_planned_workspace_bytes": 2273312768,
+      "loco_available_workspace_bytes": 15622767902,
+      "loco_layer_oom_retries": 0,
+      "loco_solver_requested_mode": "auto",
+      "loco_solver_requested_chunk": 4,
+      "calibration_shards_reused": 2,
+      "rotation_cache_hits": 0,
+      "rotation_cache_misses": 48,
+      "solver_oom_retries": 0,
+      "optimization_forward_seconds": 61.6434598684311,
+      "optimization_backward_seconds": 42.62202559709548,
+      "adam_seconds": 0.0,
+      "transfer_seconds": 0.015416352018713948,
+      "loco_solver_memory_mode_used": [
+        "resident"
+      ],
+      "loco_solver_batch_size_used": [
+        3
+      ]
+    }
+  ],
+  "compression_inclusive_stage_seconds": {
+    "loco_fitting_seconds": 2208.8537591058994,
+    "checkpoint_io_seconds": 11.24320129910484
+  },
+  "compression_wall_seconds": 4534.433508909307,
+  "compression_peak_gpu_bytes": 3180713472,
+  "compression_peak_gpu_reserved_bytes": 3231711232,
+  "compression_peak_cpu_rss_bytes": 11386765312,
+  "selected_covariance_cache_bytes": 42950988776
+}
